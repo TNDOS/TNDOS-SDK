@@ -110,6 +110,7 @@ static int probe(const TND_DEVICE *dev) {
 #define RT_ERDP     0x18
 
 #define CMD_RS      (1u << 0)          /* Run/Stop */
+#define CMD_INTE    (1u<<2)   /* 全局中断使能 —— **我们用轮询，必须清掉** */
 #define CMD_HCRST   (1u << 1)          /* Host Controller Reset */
 #define STS_HCH     (1u << 0)          /* Halted */
 #define STS_CNR     (1u << 11)         /* Controller Not Ready */
@@ -222,13 +223,27 @@ static int xhci_start(tnd_u64 op) {
         tnd_printf("  [usb]   RTSOFF=%x  interrupter 0 at %p\n",
                    (unsigned)rtsoff, (tnd_size)rt);
 
-        /* 先摆段表地址，再写段数量 —— 查到的那条提交标题是
-         * "Reset ERSTSZ together with ERSTBA"，说明这两者要配套。 */
+        /* **顺序是 ERSTSZ -> ERSTBA，不能反。**
+         *
+         * QEMU 在**写 ERSTBA 的时候**解析事件段表（xhci_er_reset）：
+         *   xhci_er_reset():
+         *     erstba = addr64(erstba_low, erstba_high);
+         *     if (intr->erstsz == 0 || erstba == 0) {
+         *         intr->er_start = 0;  intr->er_size = 0;  return;   // 直接归零
+         *     }
+         * 所以 ERSTBA 写下去那一刻 erstsz 必须已经非 0，否则 er_start 被设成 0、
+         * 而且**不会再解析一次**。后果：xhci_event() 的边界检查
+         *   if (erdp < er_start || erdp >= er_start + 16*er_size) { xhci_die(); return; }
+         * 判定越界 -> **事件被丢掉、控制器被 die 掉** —— 而且看起来像"命令没被处理"。
+         *
+         * 之前这个顺序是反的（ERSTBA -> ERSTSZ），是照着某句 "Reset ERSTSZ together
+         * with ERSTBA" 改的；那时偏移还是错的，根本看不出差别。**那次改动是元凶。**
+         * 另一个印证：寄存器读回全都对 —— 又一次「读回正确」掩盖了真问题。 */
+        wr32op(rt, RT_ERSTSZ, 1);
+        tnd_printf("  [usb]   ERSTSZ  write 1 -> read %d\n", (int)rd32op(rt, RT_ERSTSZ));
         wr64split(rt, RT_ERSTBA, (tnd_u64)(tnd_size)gErst);
         tnd_printf("  [usb]   ERSTBA  write %p -> read %p\n",
                    (tnd_size)gErst, (tnd_size)rd64(rt, RT_ERSTBA));
-        wr32op(rt, RT_ERSTSZ, 1);
-        tnd_printf("  [usb]   ERSTSZ  write 1 -> read %d\n", (int)rd32op(rt, RT_ERSTSZ));
         wr64split(rt, RT_ERDP, (tnd_u64)(tnd_size)gEvtRing);
         tnd_printf("  [usb]   ERDP    write %p -> read %p\n",
                    (tnd_size)gEvtRing, (tnd_size)rd64(rt, RT_ERDP));
@@ -247,7 +262,15 @@ static int xhci_start(tnd_u64 op) {
                (tnd_size)rd64(gCtx.base, (tnd_u32)gCtx.caplen + OP_CRCR));
 
     /* --- 7. 启动 --- */
-    wr32op(op, OP_USBCMD, rd32op(op, OP_USBCMD) | CMD_RS);
+    /* **必须清掉 CMD_INTE。**
+     *
+     * 我们只用轮询，但固件（OVMF 的 XhciDxe）把全局中断使能留着 ——
+     * 而且我们**没有自己的 IDT**（只替换了 4 个向量，其余仍然是固件的），
+     * 所以控制器一产生中断，就掉进固件的 handler 里。
+     * 这正是「敲了门铃之后访客卡在固件区、RBX 指着 USBSTS」的合理原因。 */
+    wr32op(op, OP_USBCMD, (rd32op(op, OP_USBCMD) | CMD_RS) & ~CMD_INTE);
+    tnd_printf("  [usb]   USBCMD after start = %x (INTE=%d)\n",
+               (unsigned)rd32op(op, OP_USBCMD), (int)((rd32op(op, OP_USBCMD) >> 2) & 1));
     for (i = 0; i < 200000; i++) if (!(rd32op(op, OP_USBSTS) & STS_HCH)) break;
     if (rd32op(op, OP_USBSTS) & STS_HCH) { tnd_puts("  [usb]   run: still halted\n"); return 0; }
     tnd_puts("  [usb]   running (HCH=0)\n");
@@ -460,11 +483,28 @@ int tnx_main(void) {
     rc = tnd_api()->drv_register(&gDesc);
     tnd_printf("  drv_register : %d\n", rc);
 
-    /* 本来这里要发第一条命令（No-Op）。**先不做** ——
-     * 实测：真敲了命令门铃之后，访客会卡死在固件的 XhciDxe 里
-     * （RIP 落在 0x0EF9xxxx，RBX = BAR0+0x44 = USBSTS，3 秒不动）。
-     * 和 PS/2 输入接管卡在 Ps2KeyboardDxe 是同一件事：
-     * **固件自己的驱动还活着，我们在它眼皮底下重配控制器。**
-     * 见 docs/DRIVER-SDK.md。 */
+    /* 门铃测试：验证清掉 INTE 之后，敲门铃还会不会把访客带进固件。 */
+    {
+        volatile tnd_u32 *cmd = (volatile tnd_u32 *)(tnd_size)gCmdRing;
+        volatile tnd_u32 *evt = (volatile tnd_u32 *)(tnd_size)gEvtRing;
+        tnd_u32 dboff = *(volatile tnd_u32 *)(tnd_size)(gCtx.base + 0x14);
+        long i;
+        int got = 0;
+
+        tnd_puts("\r\n  [usb] DOORBELL TEST (INTE cleared)\r\n");
+        tnd_printf("  [usb]   DBOFF=%x\r\n", (unsigned)dboff);
+        cmd[3] = ((tnd_u32)23 << 10) | 1u;      /* CR_NOOP, cycle=1 */
+        tnd_puts("  [usb]   TRB posted\r\n");
+        *(volatile tnd_u32 *)(tnd_size)(gCtx.base + dboff) = 0;
+        tnd_puts("  [usb]   doorbell rung\r\n");
+        for (i = 0; i < 4000000L; i++) if (evt[3] & 1u) { got = 1; break; }
+        tnd_printf("  [usb]   got=%d  evt[3]=%p  evt[2]=%p\r\n",
+                   got, (tnd_u64)evt[3], (tnd_u64)evt[2]);
+        if (got)
+            tnd_printf("  [usb]   type=%d ccode=%d slot=%d\r\n",
+                       (int)((evt[3] >> 10) & 0x3f), (int)((evt[2] >> 24) & 0xff),
+                       (int)((evt[3] >> 24) & 0xff));
+        tnd_puts("  [usb] DOORBELL TEST done\r\n");
+    }
     return rc;
 }
