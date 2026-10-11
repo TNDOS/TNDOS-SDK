@@ -65,11 +65,31 @@ static int probe(const TND_DEVICE *dev) {
  * 把每个寄存器再读一遍打出来，自己对。
  * ==========================================================================*/
 
+/* **这些偏移是从 QEMU 的 hw/usb/hcd-xhci.c 里读出来的，不是照规范推的。**
+ *
+ * QEMU 的 opreg switch 用的是：
+ *   0x00 USBCMD    0x04 USBSTS    0x08 PAGESIZE
+ *   0x14 DNCTRL
+ *   0x18 CRCR low  0x1c CRCR high
+ *   0x30 DCBAAP low  0x34 DCBAAP high
+ *   0x38 CONFIG
+ *
+ * 而我原先按规范字面写的是 CRCR=0x10 / DCBAAP=0x18 / CONFIG=0x20 —— 全错位。
+ * 后果极具迷惑性：写 op+0x18 其实写进了 **CRCR**，而 CRCR 收 64 位指针、
+ * 读回也正常，于是「DCBAAP 写成功了」这个假象一直成立，把排查带到别处去了。
+ * 真正没有寄存器的是 op+0x10 和 op+0x20，所以那两个写被静默丢弃。
+ *
+ * **注意 Runtime 区（interrupter）的偏移是另一回事，那组是对的**：
+ *   +0x08 ERSTSZ / +0x10 ERSTBA / +0x18 ERDP —— 所以改完就通了。
+ *
+ * 真机上以规范为准；这里是 QEMU，以实测+源码为准。 */
 #define OP_USBCMD   0x00
 #define OP_USBSTS   0x04
-#define OP_CRCR     0x10
-#define OP_DCBAAP   0x18
-#define OP_CONFIG   0x20
+#define OP_PAGESIZE 0x08
+#define OP_DNCTRL   0x14
+#define OP_CRCR     0x18
+#define OP_DCBAAP   0x30
+#define OP_CONFIG   0x38
 /* **ERSTSZ / ERSTBA / ERDP 不在 Operational 区！**
  *
  * 查规范（Renesas 数据表的表头 + 一个 SLOF 提交）得到：
