@@ -28,6 +28,9 @@ static tnd_u32 rd(tnd_u64 base, tnd_u32 off) {
 static tnd_u8 rdb(tnd_u64 base, tnd_u32 off) {
     return *(volatile tnd_u8 *)(tnd_size)(base + off);
 }
+static tnd_u64 rd64(tnd_u64 base, tnd_u32 off) {
+    return *(volatile tnd_u64 *)(tnd_size)(base + off);
+}
 
 typedef struct {
     tnd_u64 base;
@@ -116,7 +119,73 @@ static void *attach(const TND_DEVICE *dev) {
             tnd_puts("  [usb] nothing attached -- run qemu with -device usb-kbd\n");
     }
 
-    tnd_puts("  [usb] slots, device contexts and descriptor reads are the next step.\n");
+    /* --- 槽位：看看固件已经建了什么 ---
+     *
+     * 上一版发现端口上 PED 已经置位 —— 说明**固件的 xHCI 驱动已经枚举过
+     * 这些设备了**。那设备上下文数组（DCBAAP 指向的）里就应该已经有它们的
+     * 槽位。**先读出来看**，比自己从零建一套便宜得多。
+     *
+     *   DCBAAP(0x30) -> 一个 64 位指针数组，每槽一项（第 0 项是 scratchpad）
+     *   设备上下文 = 该指针；前 32 字节是 Slot Context
+     *   Slot Context 的 dw1 的 bit16-23 = **Root Hub Port Number**
+     *                 dw3 的 bit27-31 = **Slot State**
+     *
+     * 状态值：0=disabled 1=default 2=addressed 3=configured */
+    {
+        tnd_u64 dcbaap = rd64(gCtx.base, 0x30);
+        tnd_u32 hcsp1  = rd(gCtx.base, 0x04);
+        tnd_u32 cfg    = rd(gCtx.base, 0x38);
+        int maxSlots   = (int)(hcsp1 & 0xFF);
+        int maxEn      = (int)(cfg & 0xFF);
+        int found      = 0;
+
+        tnd_printf("  [usb] DCBAAP = %p   MaxSlots=%d  MaxSlotsEn=%d\n",
+                   (tnd_size)dcbaap, maxSlots, maxEn);
+
+        /* ---------------------------------------------------------------
+         * **实测：这一版读出来的 DCBAAP 是 0x2042535530000002。**
+         * 按小端拆开是 " BSU0" + 02 —— 那是 ASCII，**不是物理地址**。
+         *
+         * 0x30 这个偏移没错（xHCI 规范：0x30 是 DCBAAP，0x38 是 CONFIG），
+         * MaxSlots=64 / MaxSlotsEn=1 也都合理。所以是别的地方不对。
+         *
+         * 可能的方向（下一轮按顺序查）：
+         *   1  固件的 xHCI 驱动被拆过之后，DCBAAP 里是残留值
+         *      （端口 PED 还置位，但控制器可能已经被 reset 过）
+         *   2  这个 BAR 不是我们以为的那个控制器
+         *   3  读的时机不对 —— 应该在读之前先确认 USBCMD.RS
+         *
+         * 下面这段循环因此什么都没打印出来。**先把它留着**，
+         * 等方向查清了再回来看。
+         * --------------------------------------------------------------- */
+
+        if (dcbaap && dcbaap != ~(tnd_u64)0) {
+            for (int s = 1; s <= maxSlots && s <= 32; s++) {
+                /* 数组每项占 64 字节（xHCI 要求 64 字节对齐），只用前 8 字节 */
+                tnd_u64 dc = 0;
+                tnd_u32 dw1, dw3, speed, port, state;
+
+                for (int b = 0; b < 8; b++)
+                    dc |= (tnd_u64)((volatile tnd_u8 *)(tnd_size)(dcbaap + (tnd_u64)s * 64))[b] << (8 * b);
+                if (!dc) continue;
+
+                /* Slot Context 就在设备上下文开头 */
+                dw1   = *(volatile tnd_u32 *)(tnd_size)(dc + 4);
+                dw3   = *(volatile tnd_u32 *)(tnd_size)(dc + 12);
+                speed = (dw3 >> 20) & 0xF;
+                port  = (dw1 >> 16) & 0xFF;
+                state = (dw3 >> 27) & 0x1F;
+
+                tnd_printf("  [usb] slot %d: dc=%p  port=%d  speed=%d  state=%d%s\n",
+                           s, (tnd_size)dc, (int)port, (int)speed, (int)state,
+                           state == 3 ? "  (configured)" : "");
+                found++;
+            }
+        }
+        tnd_printf("  [usb] %d slot(s) already set up by the firmware\n", found);
+    }
+
+    tnd_puts("  [usb] reading descriptors over the existing endpoint rings is next.\n");
     return &gCtx;
 }
 
