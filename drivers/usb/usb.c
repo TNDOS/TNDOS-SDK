@@ -142,7 +142,23 @@ static void show_sts(tnd_u64 op, const char *tag) {
 }
 static void wr32op(tnd_u64 op, tnd_u32 o, tnd_u32 v) { *(volatile tnd_u32 *)(tnd_size)(op + o) = v; }
 static tnd_u32 rd32op(tnd_u64 op, tnd_u32 o) { return *(volatile tnd_u32 *)(tnd_size)(op + o); }
-static void wr64op(tnd_u64 op, tnd_u32 o, tnd_u64 v) { *(volatile tnd_u64 *)(tnd_size)(op + o) = v; }
+
+/* **写 64 位寄存器必须分两次 32 位写 —— 这不是风格问题，是 QEMU 的实现决定的。**
+ *
+ * QEMU 的 xhci_oper_write 只按 `reg` 分派，而它的 valid.max_access_size 是 8，
+ * 所以一次 8 字节写会**以低地址为 reg 整体**进入 handler —— 高 dword 那条 case
+ * **永远不会执行**。
+ *
+ * 对 CRCR 来说后果是致命的：xhci_ring_init（设置 cmd_ring.dequeue 和 ccs）
+ * 只在 **CRCR high 的 case** 里被调用。一次 8 字节写 -> 命令环从未初始化
+ * -> dequeue=0、ccs=0 -> 敲门铃时取不到 TRB -> **没有完成事件，而且不报错**。
+ *
+ * 而读回看不出来：低 dword 正是我们写的值，高 dword 本来就该是 0（地址 < 4GB）。
+ * **这又是一次「写进去能读回」的假象** —— 和 op+0x18 那次同一个坑。 */
+static void wr64split(tnd_u64 op, tnd_u32 o, tnd_u64 v) {
+    *(volatile tnd_u32 *)(tnd_size)(op + o)     = (tnd_u32)(v & 0xFFFFFFFFu);
+    *(volatile tnd_u32 *)(tnd_size)(op + o + 4) = (tnd_u32)(v >> 32);
+}
 
 /* 停 -> 复位 -> 建环 -> 启动。返回 1 成功。 */
 static int xhci_start(tnd_u64 op) {
@@ -173,7 +189,7 @@ static int xhci_start(tnd_u64 op) {
     tnd_printf("  [usb]   HCH before writes = %d\n", (rd32op(op, OP_USBSTS) & STS_HCH) ? 1 : 0);
     for (i = 0; i < 64; i++) gDcbaa[i] = 0;
     show_sts(op, "before DCBAAP");
-    wr64op(op, OP_DCBAAP, (tnd_u64)(tnd_size)gDcbaa);
+    wr64split(op, OP_DCBAAP, (tnd_u64)(tnd_size)gDcbaa);
     show_sts(op, "after DCBAAP");
     tnd_printf("  [usb]   DCBAAP  write %p -> read %p\n",
                (tnd_size)gDcbaa, (tnd_size)rd64(gCtx.base, (tnd_u32)gCtx.caplen + OP_DCBAAP));
@@ -208,12 +224,12 @@ static int xhci_start(tnd_u64 op) {
 
         /* 先摆段表地址，再写段数量 —— 查到的那条提交标题是
          * "Reset ERSTSZ together with ERSTBA"，说明这两者要配套。 */
-        wr64op(rt, RT_ERSTBA, (tnd_u64)(tnd_size)gErst);
+        wr64split(rt, RT_ERSTBA, (tnd_u64)(tnd_size)gErst);
         tnd_printf("  [usb]   ERSTBA  write %p -> read %p\n",
                    (tnd_size)gErst, (tnd_size)rd64(rt, RT_ERSTBA));
         wr32op(rt, RT_ERSTSZ, 1);
         tnd_printf("  [usb]   ERSTSZ  write 1 -> read %d\n", (int)rd32op(rt, RT_ERSTSZ));
-        wr64op(rt, RT_ERDP, (tnd_u64)(tnd_size)gEvtRing);
+        wr64split(rt, RT_ERDP, (tnd_u64)(tnd_size)gEvtRing);
         tnd_printf("  [usb]   ERDP    write %p -> read %p\n",
                    (tnd_size)gEvtRing, (tnd_size)rd64(rt, RT_ERDP));
     }
@@ -225,7 +241,7 @@ static int xhci_start(tnd_u64 op) {
      * 而是「写下去就动」。我们的环是全 0（无效 TRB），
      * 所以读回如果不是我们写的值，很可能是控制器已经动过它了 ——
      * 这一点要单独看，不能按「没写进去」处理。 */
-    wr64op(op, OP_CRCR, ((tnd_u64)(tnd_size)gCmdRing) | 1);
+    wr64split(op, OP_CRCR, ((tnd_u64)(tnd_size)gCmdRing) | 1);
     tnd_printf("  [usb]   CRCR    write %p -> read %p\n",
                (tnd_size)(((tnd_u64)(tnd_size)gCmdRing) | 1),
                (tnd_size)rd64(gCtx.base, (tnd_u32)gCtx.caplen + OP_CRCR));
@@ -443,5 +459,12 @@ int tnx_main(void) {
     tnd_puts("  ================================================\r\n");
     rc = tnd_api()->drv_register(&gDesc);
     tnd_printf("  drv_register : %d\n", rc);
+
+    /* 本来这里要发第一条命令（No-Op）。**先不做** ——
+     * 实测：真敲了命令门铃之后，访客会卡死在固件的 XhciDxe 里
+     * （RIP 落在 0x0EF9xxxx，RBX = BAR0+0x44 = USBSTS，3 秒不动）。
+     * 和 PS/2 输入接管卡在 Ps2KeyboardDxe 是同一件事：
+     * **固件自己的驱动还活着，我们在它眼皮底下重配控制器。**
+     * 见 docs/DRIVER-SDK.md。 */
     return rc;
 }
