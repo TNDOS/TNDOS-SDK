@@ -70,9 +70,24 @@ static int probe(const TND_DEVICE *dev) {
 #define OP_CRCR     0x10
 #define OP_DCBAAP   0x18
 #define OP_CONFIG   0x20
-#define OP_ERSTSZ   0x28
-#define OP_ERSTBA   0x30
-#define OP_ERDP     0x38
+/* **ERSTSZ / ERSTBA / ERDP 不在 Operational 区！**
+ *
+ * 查规范（Renesas 数据表的表头 + 一个 SLOF 提交）得到：
+ *   ERSTSZ 的偏移是 "Runtime Base + 028h + (20h x Interrupter)"
+ * xHCI 的寄存器分三块：
+ *
+ *   能力区    base + 0x00 ..          偏移 0x18 是 RTSOFF（运行时区偏移）
+ *   运行时区  base + CAPLENGTH ..     USBCMD / CRCR(0x10) / DCBAAP(0x18) / CONFIG(0x20)
+ *   运行时2   base + RTSOFF + 0x20    Interrupter 0:
+ *                                       +0x08 ERSTSZ
+ *                                       +0x10 ERSTBA
+ *                                       +0x18 ERDP
+ *
+ * 之前用 base+caplen 写 ERSTBA「成功」了 —— 那是 MMIO 空地，
+ * 写进去照样读得回，**是假象**。 */
+#define RT_ERSTSZ   0x08
+#define RT_ERSTBA   0x10
+#define RT_ERDP     0x18
 
 #define CMD_RS      (1u << 0)          /* Run/Stop */
 #define CMD_HCRST   (1u << 1)          /* Host Controller Reset */
@@ -165,16 +180,23 @@ static int xhci_start(tnd_u64 op) {
      * 上一版是 ERSTSZ 在前 —— 而 ERSTSZ 在 ERSTBA=0 时读回 0 是合理的，
      * 所以那不是「写不进去」，是顺序反了：段表地址还没告诉控制器，
      * 段数量自然无从生效。 */
-    wr64op(op, OP_ERSTBA, (tnd_u64)(tnd_size)gErst);
-    tnd_printf("  [usb]   ERSTBA  write %p -> read %p\n",
-               (tnd_size)gErst, (tnd_size)rd64(gCtx.base, (tnd_u32)gCtx.caplen + OP_ERSTBA));
-    show_sts(op, "before ERSTSZ");
-    wr32op(op, OP_ERSTSZ, 1);
-    show_sts(op, "after ERSTSZ");
-    tnd_printf("  [usb]   ERSTSZ  write 1 -> read %d\n", (int)rd32op(op, OP_ERSTSZ));
-    wr64op(op, OP_ERDP, (tnd_u64)(tnd_size)gEvtRing);
-    tnd_printf("  [usb]   ERDP    write %p -> read %p\n",
-               (tnd_size)gEvtRing, (tnd_size)rd64(gCtx.base, (tnd_u32)gCtx.caplen + OP_ERDP));
+    {
+        tnd_u32 rtsoff = rd32op(gCtx.base, 0x18);
+        tnd_u64 rt     = gCtx.base + (tnd_u64)rtsoff + 0x20;   /* Interrupter 0 */
+        tnd_printf("  [usb]   RTSOFF=%x  interrupter 0 at %p\n",
+                   (unsigned)rtsoff, (tnd_size)rt);
+
+        /* 先摆段表地址，再写段数量 —— 查到的那条提交标题是
+         * "Reset ERSTSZ together with ERSTBA"，说明这两者要配套。 */
+        wr64op(rt, RT_ERSTBA, (tnd_u64)(tnd_size)gErst);
+        tnd_printf("  [usb]   ERSTBA  write %p -> read %p\n",
+                   (tnd_size)gErst, (tnd_size)rd64(rt, RT_ERSTBA));
+        wr32op(rt, RT_ERSTSZ, 1);
+        tnd_printf("  [usb]   ERSTSZ  write 1 -> read %d\n", (int)rd32op(rt, RT_ERSTSZ));
+        wr64op(rt, RT_ERDP, (tnd_u64)(tnd_size)gEvtRing);
+        tnd_printf("  [usb]   ERDP    write %p -> read %p\n",
+                   (tnd_size)gEvtRing, (tnd_size)rd64(rt, RT_ERDP));
+    }
 
     /* --- 6. 命令环。bit0 是 RCS，第一轮用 1 --- */
     for (i = 0; i < RING_TRBS * 16; i++) gCmdRing[i] = 0;
@@ -198,9 +220,11 @@ static int xhci_start(tnd_u64 op) {
     {
         tnd_u64 rbDcbaap = rd64(gCtx.base, (tnd_u32)gCtx.caplen + OP_DCBAAP);
         tnd_u64 rbCrcr   = rd64(gCtx.base, (tnd_u32)gCtx.caplen + OP_CRCR);
-        tnd_u64 rbErstba = rd64(gCtx.base, (tnd_u32)gCtx.caplen + OP_ERSTBA);
-        tnd_u64 rbErdp   = rd64(gCtx.base, (tnd_u32)gCtx.caplen + OP_ERDP);
-        tnd_u32 rbErstsz = rd32op(op, OP_ERSTSZ);
+        /* 读回也要用 Runtime 区 —— rt 在上面那个块里，这里重新算 */
+        tnd_u64 rt       = gCtx.base + (tnd_u64)rd32op(gCtx.base, 0x18) + 0x20;
+        tnd_u64 rbErstba = rd64(rt, RT_ERSTBA);
+        tnd_u64 rbErdp   = rd64(rt, RT_ERDP);
+        tnd_u32 rbErstsz = rd32op(rt, RT_ERSTSZ);
         tnd_u32 rbCfg    = rd32op(op, OP_CONFIG);
 
         tnd_printf("  [usb]   readback: DCBAAP=%p CRCR=%p\n", (tnd_size)rbDcbaap, (tnd_size)rbCrcr);
