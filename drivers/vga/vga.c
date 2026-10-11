@@ -15,9 +15,36 @@ static int probe(const TND_DEVICE *dev) {
     return dev->Type == TND_DRV_DISPLAY;
 }
 
+/* ---------------------------------------------------- Bochs VBE Dispi 接口
+ *
+ * QEMU 的 stdvga（1234:1111）把模式设置寄存器映射在 **BAR2 + 0x500**。
+ * 每个寄存器 16 位，写各寄存器就是往对应偏移写 u16。
+ *
+ * 读 ID 是很硬的指纹：0xB0C0/0xB0C1 = VBE 2.0，0xB0C2/0xB0C3 = VBE 3.0。 */
+#define DISPI_ID      0x500
+#define DISPI_XRES    0x502
+#define DISPI_YRES    0x504
+#define DISPI_BPP     0x506
+#define DISPI_ENABLE  0x508
+#define DISPI_BANK    0x50A
+
+#define VBE_DISPI_DISABLED 0x00
+#define VBE_DISPI_ENABLED  0x01
+#define VBE_DISPI_LFB      0x40
+
+static tnd_u16 dispi_rd(tnd_u64 bar2, tnd_u32 off) {
+    return *(volatile tnd_u16 *)(tnd_size)(bar2 + off);
+}
+/* 写寄存器这一步先留着不调用 —— 设模式要等控制台归我们（见下面）。
+ * 但**不能删**：它是下一步的全部内容。标 unused 免得 warning 把构建挡掉。 */
+static void __attribute__((unused)) dispi_wr(tnd_u64 bar2, tnd_u32 off, tnd_u16 v) {
+    *(volatile tnd_u16 *)(tnd_size)(bar2 + off) = v;
+}
+
 typedef struct {
     tnd_u32 vendor, device, class;
     tnd_u64 bar0, bar2;
+    tnd_u16 dispiId, xres, yres, bpp, enable;
 } VGA_CTX;
 
 static VGA_CTX gCtx;
@@ -42,8 +69,43 @@ static void *attach(const TND_DEVICE *dev) {
     else
         tnd_printf("  [vga] prog-if 0x%x (not plain VGA)\n", (unsigned)(gCtx.class & 0xFF));
 
-    tnd_puts("  [vga] mode setting not implemented yet -- this release only\n");
-    tnd_puts("        proves we can find the card ourselves.\n");
+    /* --- 把六个 BAR 都报出来。
+     * 显卡的有趣寄存器不一定在 BAR0：帧缓冲是 BAR0，模式设置是 BAR2。 --- */
+    for (int b = 0; b < 6; b++) {
+        if (!dev->Bar[b]) continue;
+        tnd_printf("  [vga] BAR%d = %p\n", b, (tnd_size)dev->Bar[b]);
+    }
+
+    gCtx.bar2 = dev->Bar[2];
+    if (!gCtx.bar2) {
+        tnd_puts("  [vga] no BAR2 -- cannot reach the mode registers\n");
+        return &gCtx;
+    }
+
+    /* --- 读模式寄存器。**这一步不改变任何东西。** ---
+     *
+     * **为什么先不设模式**：控制台现在还在用固件的 GOP 画屏，而 GOP 的
+     * 帧缓冲和这里的 BAR0 是同一块。改了模式，正在打印的这块屏幕就花了 ——
+     * 那是「我们要往上写字的屏幕」。所以要设模式，得**先让显示控制台归我们**，
+     * 否则改完就没地方看结果了。这个顺序不能颠倒。 */
+    gCtx.dispiId = dispi_rd(gCtx.bar2, DISPI_ID);
+    gCtx.xres    = dispi_rd(gCtx.bar2, DISPI_XRES);
+    gCtx.yres    = dispi_rd(gCtx.bar2, DISPI_YRES);
+    gCtx.bpp     = dispi_rd(gCtx.bar2, DISPI_BPP);
+    gCtx.enable  = dispi_rd(gCtx.bar2, DISPI_ENABLE);
+
+    tnd_printf("  [vga] Dispi id=%x  enable=%x\n",
+               (unsigned)gCtx.dispiId, (unsigned)gCtx.enable);
+    tnd_printf("  [vga] current mode: %d x %d x %d\n",
+               (int)gCtx.xres, (int)gCtx.yres, (int)gCtx.bpp);
+
+    if ((gCtx.dispiId & 0xFFF0) == 0xB0C0)
+        tnd_puts("  [vga] ** Bochs VBE interface -- we can reach the mode registers **\n");
+    else
+        tnd_printf("  [vga] Dispi id %x is not a Bochs VBE id\n", (unsigned)gCtx.dispiId);
+
+    tnd_puts("  [vga] setting a mode has to wait until the console is ours:\n");
+    tnd_puts("        the GOP console draws through the same framebuffer.\n");
     return &gCtx;
 }
 
