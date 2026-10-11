@@ -28,11 +28,6 @@ static tnd_u32 mmio_read(tnd_u64 base, tnd_u32 off) {
     return *(volatile tnd_u32 *)(tnd_size)(base + off);
 }
 
-static int probe(const TND_DEVICE *dev) {
-    /* 类型是内核按 PCI class 定的 —— 驱动不该自己去猜类代码。
-     * 只认存储类；是不是 AHCI 要在 attach 里读 CAP/VS 才知道。 */
-    return dev->Type == TND_DRV_BLOCK;
-}
 
 typedef struct {
     tnd_u64 abar;
@@ -42,6 +37,160 @@ typedef struct {
 } AHCI_CTX;
 
 static AHCI_CTX gCtx;
+
+/* ============================================================================
+ * 读扇区
+ *
+ * **我们有个天然优势：没有分页，虚拟地址就是物理地址。** 所以 DMA 缓冲区
+ * 直接把指针写进 PRDT 就行，不用做地址翻译 —— 这是"没有内存模型"换来的。
+ *
+ * 缓冲区都是**静态对齐的**（命令列表 1KB、命令表 128B、FIS 256B），
+ * 因为分配器不保证对齐，而控制器要求这些。
+ * ==========================================================================*/
+
+#define P_CLB    0x00
+#define P_CLBU   0x04
+#define P_FB     0x08
+#define P_FBU    0x0C
+#define P_IS     0x10
+#define P_IE     0x14
+#define P_CMD    0x18
+#define P_TFD    0x20
+#define P_CI     0x38
+
+#define CMD_ST   0x0001
+#define CMD_FRE  0x0010
+#define CMD_FR   0x4000
+#define CMD_CR   0x8000
+
+#define GHC_AE   0x80000000u
+
+#define ATA_READ_DMA_EXT 0x25
+
+static void mmio_write(tnd_u64 base, tnd_u32 off, tnd_u32 v) {
+    *(volatile tnd_u32 *)(tnd_size)(base + off) = v;
+}
+
+/* 对齐要求来自规范：命令列表 1KB、FIS 接收区 256B、命令表 128B */
+static volatile tnd_u8 gCmdList[1024]  __attribute__((aligned(1024)));
+static volatile tnd_u8 gFis[256]       __attribute__((aligned(256)));
+static volatile tnd_u8 gCmdTable[256]  __attribute__((aligned(128)));
+static volatile tnd_u8 gBuf[512]       __attribute__((aligned(512)));
+
+static void put16(volatile tnd_u8 *p, tnd_u16 v) { p[0] = (tnd_u8)v; p[1] = (tnd_u8)(v >> 8); }
+static void put32(volatile tnd_u8 *p, tnd_u32 v) {
+    p[0] = (tnd_u8)v; p[1] = (tnd_u8)(v >> 8); p[2] = (tnd_u8)(v >> 16); p[3] = (tnd_u8)(v >> 24);
+}
+
+/* 从端口 p 读 count 个扇区到 buf。返回 0 成功。 */
+static int port_read(int port, tnd_u64 lba, tnd_u16 count, void *buf) {
+    tnd_u64 pr = gCtx.abar + AHCI_PORT + (tnd_u64)port * AHCI_PORT_SZ;
+    volatile tnd_u8 *hdr = gCmdList;          /* 命令头，32 字节 */
+    volatile tnd_u8 *cfis = gCmdTable;        /* 命令表前 64 字节是 CFIS */
+    volatile tnd_u8 *prdt = gCmdTable + 128;  /* PRDT 从命令表的 128 字节偏移开始 */
+    tnd_u32 cmd;
+    int i;
+
+    if (count == 0) return -1;
+
+    /* --- 1. 停这个端口 --- */
+    cmd = mmio_read(pr, P_CMD);
+    cmd &= ~(CMD_ST | CMD_FRE);
+    mmio_write(pr, P_CMD, cmd);
+    /* 等 CR/FR 真的落下 —— 不等就改地址，控制器会用旧的 */
+    for (i = 0; i < 100000; i++) {
+        if (!(mmio_read(pr, P_CMD) & (CMD_CR | CMD_FR))) break;
+    }
+    mmio_write(pr, P_IS, 0xFFFFFFFFu);        /* 清中断状态 */
+
+    /* --- 2. 命令列表和 FIS 接收区 --- */
+    for (i = 0; i < 1024; i++) gCmdList[i] = 0;
+    for (i = 0; i < 256; i++)  gFis[i] = 0;
+    for (i = 0; i < 256; i++)  gCmdTable[i] = 0;
+
+    mmio_write(pr, P_CLB,  (tnd_u32)(tnd_size)gCmdList);
+    mmio_write(pr, P_CLBU, 0);
+    mmio_write(pr, P_FB,   (tnd_u32)(tnd_size)gFis);
+    mmio_write(pr, P_FBU,  0);
+
+    /* --- 3. PRDT：一块，指向数据缓冲区 --- */
+    put32(prdt + 0, (tnd_u32)(tnd_size)buf);      /* DBA  */
+    put32(prdt + 4, 0);                           /* DBAU */
+    put32(prdt + 8, (tnd_u32)(count * 512) - 1);  /* DBC，bit0=1 表示完成后中断 */
+
+    /* --- 4. 命令头 --- */
+    put16(hdr + 0, 5);                            /* CFL = 5 个 dword（20 字节 FIS） */
+    put16(hdr + 2, 1);                            /* PRDTL = 1 项 */
+    put32(hdr + 4, (tnd_u32)(count * 512));       /* PRDBC：这次要搬多少字节 */
+    put32(hdr + 8, (tnd_u32)(tnd_size)gCmdTable);
+    put32(hdr + 12, 0);
+
+    /* --- 5. CFIS：Host to Device，READ DMA EXT --- */
+    cfis[0] = 0x27;                 /* FIS 类型 */
+    cfis[1] = 0x80;                 /* 命令位（写的话这里还要 |0x80 的位序，读就是它） */
+    cfis[2] = ATA_READ_DMA_EXT;
+    cfis[3] = 0;                    /* feature */
+    cfis[4] = (tnd_u8)(lba);
+    cfis[5] = (tnd_u8)(lba >> 8);
+    cfis[6] = (tnd_u8)(lba >> 16);
+    cfis[7] = 0x40;                 /* device: LBA 模式 */
+    cfis[8]  = (tnd_u8)(lba >> 24);
+    cfis[9]  = (tnd_u8)(lba >> 32);
+    cfis[10] = (tnd_u8)(lba >> 40);
+    cfis[12] = (tnd_u8)(count);
+    cfis[13] = (tnd_u8)(count >> 8);
+
+    /* --- 6. 起 ---
+     * **FRE 和 ST 要分两次写。** 规范要求 ST 置起时 FRE 必须已经是 1，
+     * 一次写进去在有些实现上两个位都不生效 —— 症状是 PxCI 写了不置起，
+     * 命令压根没发出去，而且没有任何报错。 */
+    mmio_write(pr, P_CMD, mmio_read(pr, P_CMD) | CMD_FRE);
+    for (i = 0; i < 100000; i++) if (mmio_read(pr, P_CMD) & CMD_FR) break;
+    mmio_write(pr, P_CMD, mmio_read(pr, P_CMD) | CMD_ST);
+    for (i = 0; i < 100000; i++) if (mmio_read(pr, P_CMD) & CMD_CR) break;
+
+    tnd_printf("  [ahci] cmd=%x (CR=%d FR=%d ST=%d FRE=%d)\n",
+               (unsigned)mmio_read(pr, P_CMD),
+               (mmio_read(pr, P_CMD) & CMD_CR) ? 1 : 0,
+               (mmio_read(pr, P_CMD) & CMD_FR) ? 1 : 0,
+               (mmio_read(pr, P_CMD) & CMD_ST) ? 1 : 0,
+               (mmio_read(pr, P_CMD) & CMD_FRE) ? 1 : 0);
+
+    /* --- 7. 发命令，等它完成 --- */
+    mmio_write(pr, P_CI, 1);                      /* 端口 0 的命令槽 */
+
+    /* **先等它被置起，再等它清掉。**
+     * 控制器要几个周期才会把这一位读回 1；直接等它清零的话，第一次读就是 0，
+     * 循环立刻退出 —— 命令根本没发出去，而且**看起来一切正常**，
+     * 缓冲区里是清零过的东西（第一次就是这么错的：LBA 0 读出来全是 0）。 */
+    for (i = 0; i < 100000; i++) {
+        if (mmio_read(pr, P_CI) & 1) break;
+    }
+    if (i >= 100000) {
+        tnd_printf("  [ahci] command never started (CI=%x CMD=%x TFD=%x IS=%x)\n",
+                   (unsigned)mmio_read(pr, P_CI), (unsigned)mmio_read(pr, P_CMD),
+                   (unsigned)mmio_read(pr, P_TFD), (unsigned)mmio_read(pr, P_IS));
+        return -4;
+    }
+
+    for (i = 0; i < 1000000; i++) {
+        tnd_u32 is = mmio_read(pr, P_IS);
+        if (is & 0x40000000u) {                   /* TFES：任务文件错误 */
+            tnd_printf("  [ahci] read failed, IS=%x TFD=%x\n",
+                       (unsigned)is, (unsigned)mmio_read(pr, P_TFD));
+            return -2;
+        }
+        if (!(mmio_read(pr, P_CI) & 1)) break;    /* 命令位清了 = 干完了 */
+    }
+    if (i >= 1000000) { tnd_puts("  [ahci] read timed out\n"); return -3; }
+    return 0;
+}
+
+static int probe(const TND_DEVICE *dev) {
+    /* 类型是内核按 PCI class 定的 —— 驱动不该自己去猜类代码。
+     * 只认存储类；是不是 AHCI 要在 attach 里读 CAP/VS 才知道。 */
+    return dev->Type == TND_DRV_BLOCK;
+}
 
 static const char *sig_name(tnd_u32 sig) {
     switch (sig) {
@@ -89,7 +238,28 @@ static void *attach(const TND_DEVICE *dev) {
     }
 
     tnd_printf("  [ahci] %d device(s) present\n", gCtx.found);
-    tnd_puts("  [ahci] reading sectors needs command lists and DMA -- next step.\n");
+
+    /* --- 使能 AHCI --- */
+    mmio_write(gCtx.abar, AHCI_GHC, mmio_read(gCtx.abar, AHCI_GHC) | GHC_AE);
+
+    /* --- 读 LBA 0 试试 ---
+     * **这个盘就是正在跑的这个系统**（ESP 挂在 SATA 口 0 上），
+     * 所以 LBA 0 应该是 FAT16 的 BPB —— 开头是 EB 3C 90 和 OEM 名。
+     * 读到它，就说明我们真的在自己搬数据了。 */
+    if (port_read(0, 0, 1, (void *)gBuf) == 0) {
+        tnd_puts("  [ahci] LBA 0 =");
+        for (int i = 0; i < 16; i++) tnd_printf(" %x", (unsigned)gBuf[i]);
+        tnd_puts("\n");
+
+        if (gBuf[0] == 0xEB && gBuf[2] == 0x90) {
+            tnd_puts("  [ahci] ** that is a FAT boot sector -- read straight off the disk **\n");
+            tnd_printf("  [ahci] OEM: %.8s\n", (const char *)&gBuf[3]);
+        } else {
+            tnd_puts("  [ahci] not a FAT boot sector (unexpected)\n");
+        }
+    }
+
+    tnd_puts("  [ahci] writing, and hooking this into the file system, are next.\n");
     return &gCtx;
 }
 
