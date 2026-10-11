@@ -107,6 +107,23 @@ static int poll(PS2_CTX *c) {
     }
 }
 
+/* ---------------------------------------------------------- 输入后端
+ *
+ * 内核从此不再直连固件 ConIn —— 这就是「键盘不依赖固件」那一步。
+ *
+ * **这个函数在驱动返回之后依然会被调用**：它住在驱动窗口，
+ * 加载程序时只清程序窗口。多窗口那个改动正是为这个。 */
+static int getkey(void) {
+    for (;;) {
+        int ch = poll(&gCtx);
+        if (ch > 0) return ch;      /* 一个字符 */
+        if (ch == 0) return 0;      /* 现在没有键 —— 上层稍后再问 */
+        /* ch == -1：Shift 之类不产字符的键，继续问下一个 */
+    }
+}
+
+static const TND_INPUT gInput = { sizeof(TND_INPUT), "PS2", getkey };
+
 /* ------------------------------------------------------------- 驱动三件套 */
 static int streq(const char *a, const char *b) {
     while (*a && *a == *b) { a++; b++; }
@@ -153,7 +170,33 @@ static void *attach(const TND_DEVICE *dev) {
         return 0;
     }
 
+    /* **把残留的 ACK 清掉。** 上面每条命令（0x60 / 0xAE / 0xAA）8042 都回一个
+     * 0xFA，再往后键盘自己还可能吐几个字节。不清的话它们会被当成按键，
+     * 吃掉开头几次轮询 —— 症状是「刚装的驱动前几个键丢了」，很难查。 */
+    for (int i = 0; i < 32; i++) {
+        if (!(inb(PS2_CMD) & ST_OUTB)) break;
+        (void)inb(PS2_DATA);
+    }
+
     gCtx.ready = 1;
+
+    /* ------------------------------------------------------------------
+     * **暂时不注册输入后端** —— 因为会和固件的键盘驱动抢同一个 8042。
+     *
+     * 固件（OVMF 的 Ps2KeyboardDxe）也在轮询这个控制器。我们先接管的话，
+     * 它会把键抢走，症状是「正在敲的一串里**只有最后一个**到」。
+     * 实测：敲 keys 只到 s，敲 vol 只到 l —— 都是最后一个。
+     *
+     * 早先那个 4 秒演示是好的，因为那时 shell 不在读，8042 是我们独占的。
+     *
+     * 要真接管，得先让固件别再碰键盘 —— 那是 ExitBootServices 之后的事
+     * （或者想办法把固件的 ConIn 显式停掉）。**在那之前不注册**，
+     * 免得把一个能用的键盘搞坏。
+     *
+     * 内核侧的输入后端和 API 都已经就位，注册是一行的事：
+     *     tnd_api()->in_register(&gInput);
+     * ---------------------------------------------------------------- */
+    (void)gInput;
     return &gCtx;
 }
 
@@ -184,24 +227,10 @@ int tnx_main(void) {
         return 1;
     }
     tnd_puts("  8042 self-test OK.\r\n");
-
-    /* 读几秒键作为证明 —— 这一段之后就不读了，
-     * 因为「驱动如何把输入交给系统」是下一步的事。 */
-    tnd_puts("\r\n  type for ~4 seconds, ESC or timeout to stop:\r\n  ");
-    for (int i = 0; i < 400; i++) {
-        int ch = poll(&gCtx);
-        if (ch == 0) {
-            /* 等 10ms。没有 sleep_ms，用 ticks 自己等 ——
-             * 枚举期间空转就是这里的等待方式。 */
-            tnd_u64 t0 = tnd_ticks();
-            while (tnd_ticks() - t0 < 10) { }
-            continue;
-        }
-        if (ch < 0) continue;
-        if (ch == 27) break;
-        tnd_putc((char)ch);
-        got++;
-    }
-    tnd_printf("\r\n  read %d key(s) straight from the 8042.\r\n", got);
-    return got ? 0 : 2;
+    tnd_puts("  the driver is installed and owns the device.\r\n");
+    tnd_puts("  NOTE: it does **not** take over input yet -- the firmware\r\n");
+    tnd_puts("        keyboard driver polls the same 8042 and would win\r\n");
+    tnd_puts("        the race. see the comment in attach().\r\n");
+    (void)got;
+    return 0;
 }
