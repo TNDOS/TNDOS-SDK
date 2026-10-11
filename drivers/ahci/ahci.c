@@ -93,6 +93,8 @@ static int port_read(int port, tnd_u64 lba, tnd_u16 count, void *buf) {
 
     if (count == 0) return -1;
 
+
+
     /* --- 1. 停这个端口 --- */
     cmd = mmio_read(pr, P_CMD);
     cmd &= ~(CMD_ST | CMD_FRE);
@@ -163,6 +165,9 @@ static int port_read(int port, tnd_u64 lba, tnd_u16 count, void *buf) {
                (mmio_read(pr, P_CMD) & CMD_ST) ? 1 : 0,
                (mmio_read(pr, P_CMD) & CMD_FRE) ? 1 : 0);
 
+    /* --- 6.5 把摆好的结构原样打出来。
+     * 这类错误**只能靠看字节发现** —— 凭记忆摆结构体，摆错一格看不出来，
+     * 但症状会跑到十万八千里外（上一个 bug 就是 DBC 写进了 Reserved）。 --- */
     /* --- 7. 发命令，等它完成 --- */
     mmio_write(pr, P_CI, 1);                      /* 端口 0 的命令槽 */
 
@@ -190,6 +195,7 @@ static int port_read(int port, tnd_u64 lba, tnd_u16 count, void *buf) {
         if (!(mmio_read(pr, P_CI) & 1)) break;    /* 命令位清了 = 干完了 */
     }
     if (i >= 1000000) { tnd_puts("  [ahci] read timed out\n"); return -3; }
+
     return 0;
 }
 
@@ -249,18 +255,28 @@ static void *attach(const TND_DEVICE *dev) {
     /* --- 使能 AHCI --- */
     mmio_write(gCtx.abar, AHCI_GHC, mmio_read(gCtx.abar, AHCI_GHC) | GHC_AE);
 
-    /* --- 读 LBA 0 试试 ---
-     * **这个盘就是正在跑的这个系统**（ESP 挂在 SATA 口 0 上），
-     * 所以 LBA 0 应该是 FAT16 的 BPB —— 开头是 EB 3C 90 和 OEM 名。
-     * 读到它，就说明我们真的在自己搬数据了。 */
-    if (port_read(0, 0, 1, (void *)gBuf) == 0) {
-        tnd_puts("  [ahci] LBA 0 =");
+    /* --- 读 LBA 2048 试试 ---
+     * **这个盘就是正在跑的这个系统**（ESP 挂在 SATA 口 0 上）。
+     *
+     * 注意是 2048 不是 0：esp.img 前面 1 MiB 是空的，文件系统从
+     * **字节 1048576 = LBA 2048** 开始（EB 3C 90 MSDOS5.0）。
+     * 一开始读 LBA 0 拿到全 0，我以为是驱动坏了 —— 其实是问错了地方：
+     * **LBA 0 本来就全是 0。** 教训：拿不到预期数据时，
+     * 先确认"那里到底该有什么"。 */
+    if (port_read(0, 2048, 1, (void *)gBuf) == 0) {
+        tnd_puts("  [ahci] LBA 2048 =");
         for (int i = 0; i < 16; i++) tnd_printf(" %x", (unsigned)gBuf[i]);
         tnd_puts("\n");
 
         if (gBuf[0] == 0xEB && gBuf[2] == 0x90) {
             tnd_puts("  [ahci] ** that is a FAT boot sector -- read straight off the disk **\n");
-            tnd_printf("  [ahci] OEM: %.8s\n", (const char *)&gBuf[3]);
+            /* 没有 %.8s，逐字符打 —— OEM 名正好 8 个字符，不带结束符 */
+            tnd_puts("  [ahci] OEM: ");
+            for (int k = 0; k < 8; k++) {
+                tnd_u8 c = gBuf[3 + k];
+                tnd_putc((c >= 32 && c < 127) ? (char)c : '.');
+            }
+            tnd_puts("\n");
         } else {
             tnd_puts("  [ahci] not a FAT boot sector (unexpected)\n");
         }
