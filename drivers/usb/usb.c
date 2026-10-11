@@ -114,13 +114,18 @@ static int xhci_start(tnd_u64 op) {
     if ((rd32op(op, OP_USBSTS) & STS_CNR)) { tnd_puts("  [usb]   reset: CNR still set\n"); return 0; }
     tnd_puts("  [usb]   reset done\n");
 
-    /* --- 3-4. 设备上下文数组 + 槽位数 --- */
+    /* --- 3-4. 设备上下文数组 + 槽位数 ---
+     * **每次写完立刻读回**，第一处对不上的就是答案。 */
+    tnd_printf("  [usb]   HCH before writes = %d\n", (rd32op(op, OP_USBSTS) & STS_HCH) ? 1 : 0);
     for (i = 0; i < 64; i++) gDcbaa[i] = 0;
     wr64op(op, OP_DCBAAP, (tnd_u64)(tnd_size)gDcbaa);
+    tnd_printf("  [usb]   DCBAAP  write %p -> read %p\n",
+               (tnd_size)gDcbaa, (tnd_size)rd64(gCtx.base, (tnd_u32)gCtx.caplen + OP_DCBAAP));
     {
         tnd_u32 maxSlots = rd32op(gCtx.base, 0x04) & 0xFF;   /* HCSPARAMS1，能力区 */
         wr32op(op, OP_CONFIG, maxSlots);
-        tnd_printf("  [usb]   DCBAAP=%p  MaxSlotsEn=%d\n", (tnd_size)gDcbaa, (int)maxSlots);
+        tnd_printf("  [usb]   CONFIG  write %d -> read %d\n",
+                   (int)maxSlots, (int)rd32op(op, OP_CONFIG));
     }
 
     /* --- 5. 事件环 --- */
@@ -133,14 +138,20 @@ static int xhci_start(tnd_u64 op) {
         for (i = 0; i < 4; i++) gErst[8 + i] = (tnd_u8)(RING_TRBS >> (8 * i));
     }
     wr32op(op, OP_ERSTSZ, 1);
+    tnd_printf("  [usb]   ERSTSZ  write 1 -> read %d\n", (int)rd32op(op, OP_ERSTSZ));
     wr64op(op, OP_ERSTBA, (tnd_u64)(tnd_size)gErst);
-    wr64op(op, OP_ERDP,   (tnd_u64)(tnd_size)gEvtRing);
-    tnd_printf("  [usb]   ERST=%p  evt ring=%p\n", (tnd_size)gErst, (tnd_size)gEvtRing);
+    tnd_printf("  [usb]   ERSTBA  write %p -> read %p\n",
+               (tnd_size)gErst, (tnd_size)rd64(gCtx.base, (tnd_u32)gCtx.caplen + OP_ERSTBA));
+    wr64op(op, OP_ERDP, (tnd_u64)(tnd_size)gEvtRing);
+    tnd_printf("  [usb]   ERDP    write %p -> read %p\n",
+               (tnd_size)gEvtRing, (tnd_size)rd64(gCtx.base, (tnd_u32)gCtx.caplen + OP_ERDP));
 
     /* --- 6. 命令环。bit0 是 RCS，第一轮用 1 --- */
     for (i = 0; i < RING_TRBS * 16; i++) gCmdRing[i] = 0;
     wr64op(op, OP_CRCR, ((tnd_u64)(tnd_size)gCmdRing) | 1);
-    tnd_printf("  [usb]   cmd ring=%p\n", (tnd_size)gCmdRing);
+    tnd_printf("  [usb]   CRCR    write %p -> read %p\n",
+               (tnd_size)(((tnd_u64)(tnd_size)gCmdRing) | 1),
+               (tnd_size)rd64(gCtx.base, (tnd_u32)gCtx.caplen + OP_CRCR));
 
     /* --- 7. 启动 --- */
     wr32op(op, OP_USBCMD, rd32op(op, OP_USBCMD) | CMD_RS);
