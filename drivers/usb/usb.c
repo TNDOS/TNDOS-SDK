@@ -137,17 +137,26 @@ static int xhci_start(tnd_u64 op) {
         for (i = 0; i < 8; i++) gErst[i] = (tnd_u8)(base >> (8 * i));
         for (i = 0; i < 4; i++) gErst[8 + i] = (tnd_u8)(RING_TRBS >> (8 * i));
     }
-    wr32op(op, OP_ERSTSZ, 1);
-    tnd_printf("  [usb]   ERSTSZ  write 1 -> read %d\n", (int)rd32op(op, OP_ERSTSZ));
+    /* **顺序：ERSTBA -> ERSTSZ -> ERDP。**
+     * 上一版是 ERSTSZ 在前 —— 而 ERSTSZ 在 ERSTBA=0 时读回 0 是合理的，
+     * 所以那不是「写不进去」，是顺序反了：段表地址还没告诉控制器，
+     * 段数量自然无从生效。 */
     wr64op(op, OP_ERSTBA, (tnd_u64)(tnd_size)gErst);
     tnd_printf("  [usb]   ERSTBA  write %p -> read %p\n",
                (tnd_size)gErst, (tnd_size)rd64(gCtx.base, (tnd_u32)gCtx.caplen + OP_ERSTBA));
+    wr32op(op, OP_ERSTSZ, 1);
+    tnd_printf("  [usb]   ERSTSZ  write 1 -> read %d\n", (int)rd32op(op, OP_ERSTSZ));
     wr64op(op, OP_ERDP, (tnd_u64)(tnd_size)gEvtRing);
     tnd_printf("  [usb]   ERDP    write %p -> read %p\n",
                (tnd_size)gEvtRing, (tnd_size)rd64(gCtx.base, (tnd_u32)gCtx.caplen + OP_ERDP));
 
     /* --- 6. 命令环。bit0 是 RCS，第一轮用 1 --- */
     for (i = 0; i < RING_TRBS * 16; i++) gCmdRing[i] = 0;
+    /* CRCR 的 bit0 是 RCS —— 写 1 表示第一轮的 cycle bit 是 1。
+     * **写下去会立刻开始处理命令环**，所以它不是「摆好等启动」，
+     * 而是「写下去就动」。我们的环是全 0（无效 TRB），
+     * 所以读回如果不是我们写的值，很可能是控制器已经动过它了 ——
+     * 这一点要单独看，不能按「没写进去」处理。 */
     wr64op(op, OP_CRCR, ((tnd_u64)(tnd_size)gCmdRing) | 1);
     tnd_printf("  [usb]   CRCR    write %p -> read %p\n",
                (tnd_size)(((tnd_u64)(tnd_size)gCmdRing) | 1),
