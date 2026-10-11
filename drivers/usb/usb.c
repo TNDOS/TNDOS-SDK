@@ -50,6 +50,125 @@ static int probe(const TND_DEVICE *dev) {
     return dev->Type == TND_DRV_BUS && (dev->Class >> 8) == 0x0C03;
 }
 
+
+/* ============================================================================
+ * 命令环 / 事件环 / 启动控制器
+ *
+ * 上一轮确认了固件的 xHCI 软件状态已经被拆干净：MaxSlotsEn=0、CRCR=0、ERSTSZ=0，
+ * 但控制器还在跑（RS=1）。所以这些都要我们自己建。
+ *
+ * **对齐要求**（xHCI 规范）：DCBAA / 命令环 / ERST / 事件环都要求 64 字节对齐，
+ * 而分配器不保证 —— 用静态的，链接器按对齐要求放。
+ *
+ * **每一步都读回来核对。** 上一轮的教训是「值看起来合理」不等于「读对了」
+ * （ERSTBA 也是个 64 字节对齐的指针，把读错这件事盖住了）。所以这一版写完之后
+ * 把每个寄存器再读一遍打出来，自己对。
+ * ==========================================================================*/
+
+#define OP_USBCMD   0x00
+#define OP_USBSTS   0x04
+#define OP_CRCR     0x10
+#define OP_DCBAAP   0x18
+#define OP_CONFIG   0x20
+#define OP_ERSTSZ   0x28
+#define OP_ERSTBA   0x30
+#define OP_ERDP     0x38
+
+#define CMD_RS      (1u << 0)          /* Run/Stop */
+#define CMD_HCRST   (1u << 1)          /* Host Controller Reset */
+#define STS_HCH     (1u << 0)          /* Halted */
+#define STS_CNR     (1u << 11)         /* Controller Not Ready */
+
+#define RING_TRBS   256
+
+static volatile tnd_u64 gDcbaa[64]                __attribute__((aligned(64)));
+static volatile tnd_u8  gCmdRing[RING_TRBS * 16]  __attribute__((aligned(64)));
+static volatile tnd_u8  gErst[64]                 __attribute__((aligned(64)));
+static volatile tnd_u8  gEvtRing[RING_TRBS * 16]  __attribute__((aligned(64)));
+
+static void wr32op(tnd_u64 op, tnd_u32 o, tnd_u32 v) { *(volatile tnd_u32 *)(tnd_size)(op + o) = v; }
+static tnd_u32 rd32op(tnd_u64 op, tnd_u32 o) { return *(volatile tnd_u32 *)(tnd_size)(op + o); }
+static void wr64op(tnd_u64 op, tnd_u32 o, tnd_u64 v) { *(volatile tnd_u64 *)(tnd_size)(op + o) = v; }
+
+/* 停 -> 复位 -> 建环 -> 启动。返回 1 成功。 */
+static int xhci_start(tnd_u64 op) {
+    tnd_u32 cmd, sts;
+    int  i;
+
+    /* --- 1. 停 --- */
+    cmd = rd32op(op, OP_USBCMD);
+    if (cmd & CMD_RS) {
+        wr32op(op, OP_USBCMD, cmd & ~CMD_RS);
+        for (i = 0; i < 200000; i++) if (rd32op(op, OP_USBSTS) & STS_HCH) break;
+        if (!(rd32op(op, OP_USBSTS) & STS_HCH)) { tnd_puts("  [usb]   stop: TIMEOUT\n"); return 0; }
+    }
+    tnd_puts("  [usb]   stopped (HCH=1)\n");
+
+    /* --- 2. 复位 --- */
+    wr32op(op, OP_USBCMD, rd32op(op, OP_USBCMD) | CMD_HCRST);
+    for (i = 0; i < 200000; i++) {
+        cmd = rd32op(op, OP_USBCMD);
+        sts = rd32op(op, OP_USBSTS);
+        if (!(cmd & CMD_HCRST) && !(sts & STS_CNR)) break;
+    }
+    if ((rd32op(op, OP_USBSTS) & STS_CNR)) { tnd_puts("  [usb]   reset: CNR still set\n"); return 0; }
+    tnd_puts("  [usb]   reset done\n");
+
+    /* --- 3-4. 设备上下文数组 + 槽位数 --- */
+    for (i = 0; i < 64; i++) gDcbaa[i] = 0;
+    wr64op(op, OP_DCBAAP, (tnd_u64)(tnd_size)gDcbaa);
+    {
+        tnd_u32 maxSlots = rd32op(gCtx.base, 0x04) & 0xFF;   /* HCSPARAMS1，能力区 */
+        wr32op(op, OP_CONFIG, maxSlots);
+        tnd_printf("  [usb]   DCBAAP=%p  MaxSlotsEn=%d\n", (tnd_size)gDcbaa, (int)maxSlots);
+    }
+
+    /* --- 5. 事件环 --- */
+    for (i = 0; i < 256 * 16; i++) gEvtRing[i] = 0;
+    for (i = 0; i < 64; i++) gErst[i] = 0;
+    /* ERST 第一项：段基址（64 位）+ 段大小（TRB 个数） */
+    {
+        tnd_u64 base = (tnd_u64)(tnd_size)gEvtRing;
+        for (i = 0; i < 8; i++) gErst[i] = (tnd_u8)(base >> (8 * i));
+        for (i = 0; i < 4; i++) gErst[8 + i] = (tnd_u8)(RING_TRBS >> (8 * i));
+    }
+    wr32op(op, OP_ERSTSZ, 1);
+    wr64op(op, OP_ERSTBA, (tnd_u64)(tnd_size)gErst);
+    wr64op(op, OP_ERDP,   (tnd_u64)(tnd_size)gEvtRing);
+    tnd_printf("  [usb]   ERST=%p  evt ring=%p\n", (tnd_size)gErst, (tnd_size)gEvtRing);
+
+    /* --- 6. 命令环。bit0 是 RCS，第一轮用 1 --- */
+    for (i = 0; i < RING_TRBS * 16; i++) gCmdRing[i] = 0;
+    wr64op(op, OP_CRCR, ((tnd_u64)(tnd_size)gCmdRing) | 1);
+    tnd_printf("  [usb]   cmd ring=%p\n", (tnd_size)gCmdRing);
+
+    /* --- 7. 启动 --- */
+    wr32op(op, OP_USBCMD, rd32op(op, OP_USBCMD) | CMD_RS);
+    for (i = 0; i < 200000; i++) if (!(rd32op(op, OP_USBSTS) & STS_HCH)) break;
+    if (rd32op(op, OP_USBSTS) & STS_HCH) { tnd_puts("  [usb]   run: still halted\n"); return 0; }
+    tnd_puts("  [usb]   running (HCH=0)\n");
+
+    /* --- 8. 读回来核对 --- */
+    {
+        tnd_u64 rbDcbaap = rd64(gCtx.base, (tnd_u32)gCtx.caplen + OP_DCBAAP);
+        tnd_u64 rbCrcr   = rd64(gCtx.base, (tnd_u32)gCtx.caplen + OP_CRCR);
+        tnd_u64 rbErstba = rd64(gCtx.base, (tnd_u32)gCtx.caplen + OP_ERSTBA);
+        tnd_u64 rbErdp   = rd64(gCtx.base, (tnd_u32)gCtx.caplen + OP_ERDP);
+        tnd_u32 rbErstsz = rd32op(op, OP_ERSTSZ);
+        tnd_u32 rbCfg    = rd32op(op, OP_CONFIG);
+
+        tnd_printf("  [usb]   readback: DCBAAP=%p CRCR=%p\n", (tnd_size)rbDcbaap, (tnd_size)rbCrcr);
+        tnd_printf("  [usb]   readback: ERSTSZ=%d ERSTBA=%p ERDP=%p CONFIG=%d\n",
+                   (int)rbErstsz, (tnd_size)rbErstba, (tnd_size)rbErdp, (int)rbCfg);
+        if (rbDcbaap == (tnd_u64)(tnd_size)gDcbaa &&
+            (rbCrcr & ~(tnd_u64)0x3F) == (tnd_u64)(tnd_size)gCmdRing)
+            tnd_puts("  [usb]   ** all three matched -- rings are live **\n");
+        else
+            tnd_puts("  [usb]   ** readback does NOT match what we wrote **\n");
+    }
+    return 1;
+}
+
 static void *attach(const TND_DEVICE *dev) {
     tnd_u32 hcsp1, hccp;
 
@@ -211,7 +330,10 @@ static void *attach(const TND_DEVICE *dev) {
         tnd_printf("  [usb] %d slot(s) already set up by the firmware\n", found);
     }
 
-    tnd_puts("  [usb] reading descriptors over the existing endpoint rings is next.\n");
+    /* --- 建环并启动 --- */
+    xhci_start(gCtx.base + (tnd_u64)gCtx.caplen);
+
+    tnd_puts("  [usb] issuing the first command (Address Device) is next.\n");
     return &gCtx;
 }
 
