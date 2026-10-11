@@ -102,6 +102,19 @@ static int probe(const TND_DEVICE *dev) {
      * 下一步：把 A 版和 C 版各反汇编出来对比 probe 那几行。
      * #################################################################### */
     gTouch++;
+
+    /* **实验：读 %rsp 看栈对齐。**
+     * MS ABI 要求调用时 %rsp 32 字节对齐，SysV 只要求 16。
+     * 跨 ABI 互调时这是最经典的坑 —— 被调函数用了 SSE 对齐指令（movaps）
+     * 而栈没对齐，就会 #GP。而"纯函数不用 SSE、有副作用的函数会用"，
+     * 正好对上观察到的现象。
+     * 正常进入 SysV 函数时应该是 **rsp % 16 == 8**（call 压了 8 字节返回地址）。 */
+    {
+        tnd_u64 sp;
+        __asm__ __volatile__("movq %%rsp, %0" : "=r"(sp));
+        tnd_printf("  [nvme] probe:   rsp=%p  mod16=%d (want 8)\n",
+                   (tnd_size)sp, (int)(sp & 0xF));
+    }
     return dev->Type == TND_DRV_BLOCK && (dev->Class >> 8) == 0x0108;
 }
 
@@ -161,6 +174,13 @@ int tnx_main(void) {
     tnd_puts("  ================================================\r\n");
     /* 实验的对照点：**在跨 ABI 回调之前**先读写一次同一段内存。
      * 实测这里正常，而 probe 里写它会让整个驱动挂 —— 见上面 gTouch 的注释。 */
+    /* 对照点：tnx_main 是驱动内部被 tnx_entry 调的，栈对齐应该是正常的 */
+    {
+        tnd_u64 sp;
+        __asm__ __volatile__("movq %%rsp, %0" : "=r"(sp));
+        tnd_printf("  [nvme] tnx_main: rsp=%p  mod16=%d (want 8)\n",
+                   (tnd_size)sp, (int)(sp & 0xF));
+    }
     tnd_printf("  [nvme] gTouch at %p  value %d\n", (tnd_size)&gTouch, (int)gTouch);
     gTouch = 7;
     tnd_printf("  [nvme] wrote it, now %d\n", (int)gTouch);
