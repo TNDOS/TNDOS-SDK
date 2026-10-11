@@ -142,9 +142,18 @@ static void *attach(const TND_DEVICE *dev) {
          *   能力区   base + 0x00 .. caplen-1   CAPLENGTH / HCSPARAMS / HCCPARAMS
          *   运行时区 base + caplen ..          USBCMD / USBSTS / DCBAAP / CONFIG / 端口
          * 混用不会报错，只会读到别的东西。 */
-        tnd_u64 dcbaap = rd64(gCtx.base, (tnd_u32)gCtx.caplen + 0x30);
+        /* **运行时寄存器区的正确偏移（xHCI 规范 5.4）：**
+         *   0x00 USBCMD      0x04 USBSTS     0x08 PAGESIZE   0x0C DNCTRL
+         *   0x10 CRCR        0x18 DCBAAP     0x20 CONFIG
+         *   0x28 ERSTSZ      0x2C ERSTBA-l  0x30 ERSTBA-h   0x38 ERDP
+         *
+         * 我前两版用的是 0x30 / 0x38 —— 那两个是 ERSTBA 和 ERDP。
+         * **ERSTBA 恰好也是个 64 字节对齐的指针**，所以打出来的 0xE4100000
+         * 看着完全像样，把「读错了」这件事盖住了。
+         * 这就是为什么「读对了」这一步不能靠"值看起来合理"来判断。 */
+        tnd_u64 dcbaap = rd64(gCtx.base, (tnd_u32)gCtx.caplen + 0x18);
         tnd_u32 hcsp1  = rd(gCtx.base, 0x04);                                 /* 能力区，对的 */
-        tnd_u32 cfg    = rd(gCtx.base, (tnd_u32)gCtx.caplen + 0x38);
+        tnd_u32 cfg    = rd(gCtx.base, (tnd_u32)gCtx.caplen + 0x20);
         int maxSlots   = (int)(hcsp1 & 0xFF);
         int maxEn      = (int)(cfg & 0xFF);
         int found      = 0;
@@ -157,9 +166,16 @@ static void *attach(const TND_DEVICE *dev) {
         {
             tnd_u32 usbcmd = rd(gCtx.base, (tnd_u32)gCtx.caplen + 0x00);
             tnd_u32 usbsts = rd(gCtx.base, (tnd_u32)gCtx.caplen + 0x04);
+            tnd_u64 crcr   = rd64(gCtx.base, (tnd_u32)gCtx.caplen + 0x10);
+            /* ERSTBA 是 64 位，在 op+0x30（不是 0x2C —— 0x2C 是它的低半，
+             * 直接按 u64 读会跨到 ERDP 上去） */
+            tnd_u64 erstba = rd64(gCtx.base, (tnd_u32)gCtx.caplen + 0x30);
+            tnd_u32 erstsz = rd(gCtx.base, (tnd_u32)gCtx.caplen + 0x28);
             tnd_printf("  [usb] USBCMD=%x (RS=%d)  USBSTS=%x (HCH=%d)\n",
                        (unsigned)usbcmd, usbcmd & 1,
                        (unsigned)usbsts, usbsts & 1);
+            tnd_printf("  [usb] CRCR=%p  ERSTSZ=%d  ERSTBA=%p\n",
+                       (tnd_size)crcr, (int)erstsz, (tnd_size)erstba);
         }
 
         if (dcbaap && dcbaap != ~(tnd_u64)0) {
@@ -185,6 +201,13 @@ static void *attach(const TND_DEVICE *dev) {
                 found++;
             }
         }
+        /* 用**正确偏移**读出来的三个寄存器，一致地说明同一件事：
+         *   MaxSlotsEn(op+0x20) = 0   没有使能的槽位
+         *   CRCR      (op+0x10) = 0   命令环没了
+         *   ERSTSZ    (op+0x28) = 0   事件环段表没了
+         * 固件的 xHCI 驱动**彻底拆掉了它的软件状态**。
+         * 端口还保持 PED 是硬件行为，不代表固件还占着。
+         * -> 命令环、事件环、设备上下文、槽位，全都要我们自己建。 */
         tnd_printf("  [usb] %d slot(s) already set up by the firmware\n", found);
     }
 
