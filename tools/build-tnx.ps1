@@ -11,7 +11,14 @@ param(
     [Parameter(Mandatory=$true)][string[]]$Source,
     [Parameter(Mandatory=$true)][string]$Out,
     [switch]$Keep,
-    [switch]$Quiet
+    [switch]$Quiet,
+    # 映像基址。不填 = 程序窗口(0x1000000)。
+    # **驱动填 0x2000000** —— 内核只认这两个窗口，别的会被拒绝。
+    #
+    # 名字不能叫 $Base：**PowerShell 变量名不区分大小写**，
+    # 而下面取文件名的循环用了 $base —— 会把它悄悄覆盖掉，
+    # 症状是 --defsym=TNX_BASE=drvtest 这种看不懂的东西。
+    [string]$ImageBase = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -44,7 +51,16 @@ foreach ($src in $allSrc) {
 
 $elf = Join-Path $work ([System.IO.Path]::GetFileNameWithoutExtension($Out) + '.elf')
 if (-not $Quiet) { Write-Host "  [ ld ] linking" }
-$la = @('-m','elf_x86_64','-T',(Join-Path $LINKER_DIR 'tnx.ld'),'-o',$elf) + $objs
+# 两种形状分开写，**不要用 += 拼** ——
+# PowerShell 的数组拼接会把 '--defsym=...' 拆成两段，lld 就会把下一个参数
+# 当成表达式，报出「symbol not found: tndrt」这种看不懂的错。
+if ($ImageBase -ne '') {
+    $la = @('-m','elf_x86_64','-T',(Join-Path $LINKER_DIR 'tnx.ld'),
+            ('--defsym=TNX_BASE=' + $ImageBase), '-o', $elf) + $objs
+} else {
+    $la = @('-m','elf_x86_64','-T',(Join-Path $LINKER_DIR 'tnx.ld'), '-o', $elf) + $objs
+}
+if (-not $Quiet) { Write-Host ("  [ ld ] " + ($la -join ' ')) }
 & $LLD @la
 if ($LASTEXITCODE -ne 0) { throw 'ld.lld 链接失败' }
 

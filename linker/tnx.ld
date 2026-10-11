@@ -12,7 +12,10 @@ ENTRY(tnx_entry)
 
 SECTIONS
 {
-    . = 0x0000000001000000;
+    /* 基址可以用 --defsym=TNX_BASE=0x... 覆盖。
+     * 程序用 0x1000000，**驱动用 0x2000000** —— 内核只认这两个窗口。
+     * 一个脚本两个用途，省得两份链接脚本各自漂移。 */
+    . = DEFINED(TNX_BASE) ? TNX_BASE : 0x0000000001000000;
 
     .text : ALIGN(16) {
         *(.text.entry)
