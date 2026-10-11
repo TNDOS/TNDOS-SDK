@@ -132,9 +132,19 @@ static void *attach(const TND_DEVICE *dev) {
      *
      * 状态值：0=disabled 1=default 2=addressed 3=configured */
     {
-        tnd_u64 dcbaap = rd64(gCtx.base, 0x30);
-        tnd_u32 hcsp1  = rd(gCtx.base, 0x04);
-        tnd_u32 cfg    = rd(gCtx.base, 0x38);
+        /* **DCBAAP 和 CONFIG 在运行时寄存器区，不是能力寄存器区。**
+         *
+         * 上一版用 gCtx.base 去读 0x30 / 0x38 —— 那是能力区里的别的东西，
+         * 所以 DCBAAP 打印成 0x2042535530000002（拆开是 ASCII " BSU0"）。
+         * 而端口的读之所以是对的，是因为它一直用的 op。
+         *
+         * 记一笔：xHCI 的两块寄存器区分得很清楚 ——
+         *   能力区   base + 0x00 .. caplen-1   CAPLENGTH / HCSPARAMS / HCCPARAMS
+         *   运行时区 base + caplen ..          USBCMD / USBSTS / DCBAAP / CONFIG / 端口
+         * 混用不会报错，只会读到别的东西。 */
+        tnd_u64 dcbaap = rd64(gCtx.base, (tnd_u32)gCtx.caplen + 0x30);
+        tnd_u32 hcsp1  = rd(gCtx.base, 0x04);                                 /* 能力区，对的 */
+        tnd_u32 cfg    = rd(gCtx.base, (tnd_u32)gCtx.caplen + 0x38);
         int maxSlots   = (int)(hcsp1 & 0xFF);
         int maxEn      = (int)(cfg & 0xFF);
         int found      = 0;
@@ -142,22 +152,15 @@ static void *attach(const TND_DEVICE *dev) {
         tnd_printf("  [usb] DCBAAP = %p   MaxSlots=%d  MaxSlotsEn=%d\n",
                    (tnd_size)dcbaap, maxSlots, maxEn);
 
-        /* ---------------------------------------------------------------
-         * **实测：这一版读出来的 DCBAAP 是 0x2042535530000002。**
-         * 按小端拆开是 " BSU0" + 02 —— 那是 ASCII，**不是物理地址**。
-         *
-         * 0x30 这个偏移没错（xHCI 规范：0x30 是 DCBAAP，0x38 是 CONFIG），
-         * MaxSlots=64 / MaxSlotsEn=1 也都合理。所以是别的地方不对。
-         *
-         * 可能的方向（下一轮按顺序查）：
-         *   1  固件的 xHCI 驱动被拆过之后，DCBAAP 里是残留值
-         *      （端口 PED 还置位，但控制器可能已经被 reset 过）
-         *   2  这个 BAR 不是我们以为的那个控制器
-         *   3  读的时机不对 —— 应该在读之前先确认 USBCMD.RS
-         *
-         * 下面这段循环因此什么都没打印出来。**先把它留着**，
-         * 等方向查清了再回来看。
-         * --------------------------------------------------------------- */
+        /* 顺便看一眼控制器在不在跑 —— RS 位（USBCMD bit0）。
+         * 如果没在跑，下面的设备上下文就不该信。 */
+        {
+            tnd_u32 usbcmd = rd(gCtx.base, (tnd_u32)gCtx.caplen + 0x00);
+            tnd_u32 usbsts = rd(gCtx.base, (tnd_u32)gCtx.caplen + 0x04);
+            tnd_printf("  [usb] USBCMD=%x (RS=%d)  USBSTS=%x (HCH=%d)\n",
+                       (unsigned)usbcmd, usbcmd & 1,
+                       (unsigned)usbsts, usbsts & 1);
+        }
 
         if (dcbaap && dcbaap != ~(tnd_u64)0) {
             for (int s = 1; s <= maxSlots && s <= 32; s++) {
