@@ -113,10 +113,17 @@ static int port_read(int port, tnd_u64 lba, tnd_u16 count, void *buf) {
     mmio_write(pr, P_FB,   (tnd_u32)(tnd_size)gFis);
     mmio_write(pr, P_FBU,  0);
 
-    /* --- 3. PRDT：一块，指向数据缓冲区 --- */
-    put32(prdt + 0, (tnd_u32)(tnd_size)buf);      /* DBA  */
-    put32(prdt + 4, 0);                           /* DBAU */
-    put32(prdt + 8, (tnd_u32)(count * 512) - 1);  /* DBC，bit0=1 表示完成后中断 */
+    /* --- 3. PRDT：一块，指向数据缓冲区。
+     *
+     * **PRDT 项是 16 字节，DBC 在偏移 0x0C 而不是 0x08**：
+     *     0x00 DBA (4) | 0x04 DBAU (4) | 0x08 Reserved (4) | 0x0C DBC (4)
+     * 写错一格的话，Reserved 拿到字节数、**DBC 是 0** ——
+     * 控制器就搬 0 字节。而 IS 里照样有 DHRS，看起来命令执行过了，
+     * 只是数据没动。这就是上一轮读回全 0 的原因。 */
+    put32(prdt + 0,  (tnd_u32)(tnd_size)buf);      /* DBA      */
+    put32(prdt + 4,  0);                           /* DBAU     */
+    put32(prdt + 8,  0);                           /* Reserved */
+    put32(prdt + 12, (tnd_u32)(count * 512) - 1);  /* DBC：字节数-1，bit31 才是中断位 */
 
     /* --- 4. 命令头 --- */
     put16(hdr + 0, 5);                            /* CFL = 5 个 dword（20 字节 FIS） */
@@ -167,7 +174,7 @@ static int port_read(int port, tnd_u64 lba, tnd_u16 count, void *buf) {
         if (mmio_read(pr, P_CI) & 1) break;
     }
     if (i >= 100000) {
-        tnd_printf("  [ahci] command never started (CI=%x CMD=%x TFD=%x IS=%x)\n",
+        tnd_printf("  [ahci] command did not complete (CI=%x CMD=%x TFD=%x IS=%x)\n",
                    (unsigned)mmio_read(pr, P_CI), (unsigned)mmio_read(pr, P_CMD),
                    (unsigned)mmio_read(pr, P_TFD), (unsigned)mmio_read(pr, P_IS));
         return -4;
