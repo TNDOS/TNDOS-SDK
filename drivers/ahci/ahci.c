@@ -200,9 +200,11 @@ static int port_read(int port, tnd_u64 lba, tnd_u16 count, void *buf) {
 }
 
 static int probe(const TND_DEVICE *dev) {
-    /* 类型是内核按 PCI class 定的 —— 驱动不该自己去猜类代码。
-     * 只认存储类；是不是 AHCI 要在 attach 里读 CAP/VS 才知道。 */
-    return dev->Type == TND_DRV_BLOCK;
+    /* **认子类 0x0106（SATA），不是整个存储类。**
+     * 只看 TND_DRV_BLOCK 的话 NVMe（0x0108）也会被认领 —— 那个设备没有
+     * BAR5，attach 会失败。看起来"能用"，但那是碰巧，不是正确：
+     * 它会给日志里留一句莫名其妙的 attach 失败。 */
+    return dev->Type == TND_DRV_BLOCK && (dev->Class >> 8) == 0x0106;
 }
 
 static const char *sig_name(tnd_u32 sig) {

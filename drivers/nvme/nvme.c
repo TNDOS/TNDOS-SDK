@@ -1,0 +1,103 @@
+/* ============================================================================
+ * TNDDOS 驱动：NVMe 第一版 —— 看得见控制器
+ *
+ * 和 AHCI / USB 的第一步同一个做法：**先证明我们真的在跟控制器对话**，
+ * 再谈建队列、发命令、搬数据。
+ *
+ * NVMe 的寄存器在 BAR0：
+ *   0x0000 CAP  (u64) —— bit0-15 MQES(队列深度)，bit32-35 DSTRD(门铃步长)
+ *   0x0008 VS   (u32) —— 版本，高 16 位主版本
+ *   0x000C INTMS / 0x0010 INTMC —— 中断掩码
+ *   0x0014 CC   (u32) —— 配置（EN 位是 bit0）
+ *   0x0018 CSTS (u32) —— 状态（RDY 位是 bit0）
+ *   0x0020 AQA  / 0x0028 ASQ / 0x0030 ACQ —— 管理队列
+ *   0x1000+ 是门铃区
+ *
+ * **DSTRD 是很硬的指纹**：它是门铃之间的字节间隔的对数（实际步长 = 4 << DSTRD）。
+ * 读到离谱的值就说明这根本不是 NVMe 控制器。
+ * ==========================================================================*/
+#include "tndrt.h"
+
+#define NVME_CAP   0x0000
+#define NVME_VS    0x0008
+#define NVME_CC    0x0014
+#define NVME_CSTS  0x0018
+#define NVME_AQA   0x0020
+#define NVME_ASQ   0x0028
+#define NVME_ACQ   0x0030
+
+static tnd_u32 rd32(tnd_u64 b, tnd_u32 o) { return *(volatile tnd_u32 *)(tnd_size)(b + o); }
+static tnd_u64 rd64(tnd_u64 b, tnd_u32 o) { return *(volatile tnd_u64 *)(tnd_size)(b + o); }
+
+typedef struct {
+    tnd_u64 base;
+    tnd_u64 cap;
+    tnd_u32 vs;
+    tnd_u32 mqes, dstrd, timeout;
+} NVME_CTX;
+
+static NVME_CTX gCtx;
+
+/* 认子类 0x0108（NVM）。**不是整个存储类** —— 那会把 AHCI 也认领了。 */
+static int probe(const TND_DEVICE *dev) {
+    return dev->Type == TND_DRV_BLOCK && (dev->Class >> 8) == 0x0108;
+}
+
+static void *attach(const TND_DEVICE *dev) {
+    tnd_u32 cc, csts;
+
+    gCtx.base = dev->Bar[0] & ~(tnd_u64)0x3FFF;   /* 寄存器区要 16KB 对齐 */
+    if (!gCtx.base) {
+        tnd_puts("  [nvme] BAR0 is zero -- not a usable controller\n");
+        return 0;
+    }
+
+    gCtx.cap  = rd64(gCtx.base, NVME_CAP);
+    gCtx.vs   = rd32(gCtx.base, NVME_VS);
+    cc        = rd32(gCtx.base, NVME_CC);
+    csts      = rd32(gCtx.base, NVME_CSTS);
+
+    gCtx.mqes    = (tnd_u32)(gCtx.cap & 0xFFFF);          /* 队列深度-1 */
+    gCtx.dstrd   = (tnd_u32)((gCtx.cap >> 32) & 0xF);     /* 门铃步长 = 4 << dstrd */
+    gCtx.timeout = (tnd_u32)((gCtx.cap >> 24) & 0xFF);    /* 超时，单位 500ms */
+
+    tnd_printf("  [nvme] BAR0 = %p\n", (tnd_size)gCtx.base);
+    tnd_printf("  [nvme] version %x.%x\n",
+               (unsigned)((gCtx.vs >> 16) & 0xFFFF), (unsigned)(gCtx.vs & 0xFFFF));
+    tnd_printf("  [nvme] cap %p\n", (tnd_size)gCtx.cap);
+    tnd_printf("  [nvme] queue depth %d  doorbell stride %d bytes\n",
+               (int)(gCtx.mqes + 1), (int)(4u << gCtx.dstrd));
+    tnd_printf("  [nvme] cc=%x csts=%x\n", (unsigned)cc, (unsigned)csts);
+
+    /* DSTRD 的合理范围是 0..7（步长 4..512 字节）。离谱就说明认错设备了。 */
+    if (gCtx.dstrd > 7) {
+        tnd_printf("  [nvme] doorbell stride %d looks wrong -- not NVMe?\n", (int)gCtx.dstrd);
+        return 0;
+    }
+
+    tnd_puts("  [nvme] controller looks alive.\n");
+    if (csts & 1) tnd_puts("  [nvme] CSTS.RDY is set (controller already enabled)\n");
+    else          tnd_puts("  [nvme] CSTS.RDY is clear (controller not enabled yet)\n");
+
+    tnd_puts("  [nvme] admin queues, IDENTIFY and I/O are the next step.\n");
+    return &gCtx;
+}
+
+static void detach(void *ctx) { (void)ctx; }
+
+static const TND_DRIVER_DESC gDesc = {
+    sizeof(TND_DRIVER_DESC),
+    TND_DRV_BLOCK,
+    "NVME",
+    probe, attach, detach
+};
+
+int tnx_main(void) {
+    int rc;
+    tnd_puts("\r\n  ================================================\r\n");
+    tnd_puts("   NVMe -- find the controller ourselves\r\n");
+    tnd_puts("  ================================================\r\n");
+    rc = tnd_api()->drv_register(&gDesc);
+    tnd_printf("  drv_register : %d\n", rc);
+    return rc;
+}
