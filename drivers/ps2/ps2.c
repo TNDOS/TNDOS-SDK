@@ -3,8 +3,11 @@
  *
  * **第一个真的碰硬件的驱动。** 在此之前键盘一直是固件的 ConIn。
  *
- * 为什么驱动必须是 TNX：内核是 MS ABI，**不能用内联汇编**，碰不到端口。
- * 驱动是 SysV，内联汇编可用。这不是选择，是 ABI 逼出来的。
+ * 为什么硬件访问放在驱动里：内核是 MS ABI，**曾以为不能用内联汇编** ——
+ * 后来实测那是错的（当时失败的其实是 __inbyte 那个 MS 内建函数链接不上，
+ * 不是内联汇编本身；clang 在 x86_64-pc-windows-msvc 下接受 GNU 内联汇编）。
+ * 所以现在这是个**设计选择**，不是 ABI 逼出来的：驱动里做硬件访问，
+ * 好处是隔离和可替换，而不是"只能这么做"。
  *
  * 没有 IDT，所以走**轮询**；8042 的键盘中断在配置字节里是关掉的。
  * 这和驱动 SDK 草案第 2 节一致：中断的位置先留着，实现等需求。
@@ -26,6 +29,7 @@ static void outb(unsigned short p, unsigned char v) {
 #define PS2_CMD  0x64      /* 写=命令，读=状态 */
 #define ST_OUTB  0x01      /* 输出缓冲满：有数据可读 */
 #define ST_INPB  0x02      /* 输入缓冲满：先别写 */
+#define ST_AUX   0x20      /* 输出缓冲里的字节来自**鼠标**（aux 通道） */
 
 /* ------------------------------------------------ 绑定实例（状态在这）
  * 只有一个 8042，所以实例就是这一个。**不放一堆全局变量** ——
@@ -34,6 +38,13 @@ typedef struct {
     int ready;
     int shift, ctrl, alt, caps, ext;
     int keys;            /* 读到过几个键 */
+
+    /* --- 鼠标（aux 通道，和键盘共用 8042） --- */
+    int mready;
+    int mcycle;          /* 收包进度：0..3 */
+    unsigned char mpkt[3];
+    int mpkts;           /* 收到过几个完整包 */
+    int mx, my, mbtn;    /* 最后一次的位移和按键 */
 } PS2_CTX;
 
 static PS2_CTX gCtx;
@@ -54,6 +65,75 @@ static void data(unsigned char d) { if (wait_write()) outb(PS2_DATA, d); }
 static int read_byte(void) {
     if (!(inb(PS2_CMD) & ST_OUTB)) return -1;
     return (int)inb(PS2_DATA);
+}
+
+/* 读一个字节，并告诉调用者它来自哪个通道。
+ * **状态必须在读 0x60 之前取** —— 读数据口会把状态位清掉。 */
+static int read_byte_ex(int *fromAux) {
+    unsigned char st;
+    if (!(inb(PS2_CMD) & ST_OUTB)) return -1;
+    st = inb(PS2_CMD);
+    if (fromAux) *fromAux = (st & ST_AUX) ? 1 : 0;
+    return (int)inb(PS2_DATA);
+}
+
+/* ---------------------------------------------------------------- 鼠标
+ * PS/2 鼠标的包是 3 个字节：
+ *   byte0  bit3 必须=1（否则是丢了同步，丢掉重来）
+ *          bit0/1/2 = 左/右/中键，bit4/5 = x/y 符号，bit6/7 = 溢出
+ *   byte1  dx（有符号）
+ *   byte2  dy（有符号，**屏幕坐标向下为正**，和直觉相反）
+ * 包与包之间不能乱：byte0 靠 bit3=1 认出来。 */
+static void mouse_byte(PS2_CTX *c, unsigned char b) {
+    if (c->mcycle == 0 && !(b & 0x08)) return;      /* 不是包首，丢 */
+    c->mpkt[c->mcycle++] = b;
+    if (c->mcycle < 3) return;
+
+    {
+        int flags = c->mpkt[0];
+        int dx = c->mpkt[1];
+        int dy = c->mpkt[2];
+        if (flags & 0x10) dx -= 256;
+        if (flags & 0x20) dy -= 256;
+        c->mx = dx; c->my = dy; c->mbtn = flags & 0x07;
+        c->mpkts++;
+        tnd_printf("  [ps2] mouse pkt %d: dx=%d dy=%d buttons=%d\n",
+                   c->mpkts, dx, dy, c->mbtn);
+    }
+    c->mcycle = 0;
+}
+
+/* 使能 aux 端口，并让鼠标开始上报数据。 */
+static int mouse_init(PS2_CTX *c) {
+    unsigned char cfg;
+    int r;
+
+    for (int i = 0; i < 32; i++) {              /* 清残留 */
+        if (!(inb(PS2_CMD) & ST_OUTB)) break;
+        (void)inb(PS2_DATA);
+    }
+
+    cmd(0xA8);                                  /* 使能 aux（鼠标）端口 */
+
+    cmd(0x20);                                  /* 读配置字节 */
+    if (!wait_read()) return 0;
+    cfg = inb(PS2_DATA);
+
+    cfg &= (unsigned char)~0x20;                /* 关 port2 翻译：鼠标要**原始包** */
+    cfg &= (unsigned char)~0x02;                /* 轮询，不要鼠标中断 */
+    cfg &= (unsigned char)~0x08;                /* 打开 port2 时钟 */
+    cmd(0x60); data(cfg);
+
+    cmd(0xD4); data(0xF4);                      /* 0xD4=发给鼠标, 0xF4=开始上报 */
+    if (!wait_read()) { tnd_puts("  [ps2] mouse: no ACK for 0xF4\n"); return 0; }
+    r = inb(PS2_DATA);
+    if (r != 0xFA) {
+        tnd_printf("  [ps2] mouse: 0xF4 answered 0x%x (expected 0xFA)\n", r);
+        return 0;
+    }
+    tnd_puts("  [ps2] mouse: aux port enabled, data reporting on\n");
+    c->mready = 1;
+    return 1;
 }
 
 /* ------------------------------------------------------ 扫描码 -> ASCII
@@ -179,6 +259,7 @@ static void *attach(const TND_DEVICE *dev) {
     }
 
     gCtx.ready = 1;
+    (void)mouse_init(&gCtx);
 
     /* ------------------------------------------------------------------
      * **暂时不注册输入后端** —— 因为会和固件的键盘驱动抢同一个 8042。
@@ -231,6 +312,22 @@ int tnx_main(void) {
     tnd_puts("  NOTE: it does **not** take over input yet -- the firmware\r\n");
     tnd_puts("        keyboard driver polls the same 8042 and would win\r\n");
     tnd_puts("        the race. see the comment in attach().\r\n");
+
+    /* 鼠标验证：轮询一段时间，把收到的包打出来。
+     * 上限同时看「包数」和「迭代数」，免得没鼠标时死等。 */
+    if (gCtx.mready) {
+        tnd_puts("\r\n  mouse test: move the pointer now (10s window)...\r\n");
+        for (long i = 0; i < 60000000L && gCtx.mpkts < 12; i++) {
+            int aux = 0;
+            int b = read_byte_ex(&aux);
+            if (b < 0) continue;
+            if (aux) mouse_byte(&gCtx, (unsigned char)b);
+        }
+        tnd_printf("  mouse test done: %d packet(s)\n", gCtx.mpkts);
+    } else {
+        tnd_puts("  mouse: not present (aux init failed).\r\n");
+    }
+
     (void)got;
     return 0;
 }
