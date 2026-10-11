@@ -81,11 +81,30 @@ static int probe(const TND_DEVICE *dev) {
 
 #define RING_TRBS   256
 
-static volatile tnd_u64 gDcbaa[64]                __attribute__((aligned(64)));
-static volatile tnd_u8  gCmdRing[RING_TRBS * 16]  __attribute__((aligned(64)));
-static volatile tnd_u8  gErst[64]                 __attribute__((aligned(64)));
-static volatile tnd_u8  gEvtRing[RING_TRBS * 16]  __attribute__((aligned(64)));
+/* **对齐用 4096，不是 64。**
+ *
+ * xHCI 规范要求 DCBAAP / 命令环 / ERST / 事件环的地址按 **HCCPARAMS1 的
+ * AC64 和 PAGESIZE 寄存器**决定的对齐来放 —— 常见实现要求 **4KB**。
+ * 前几版我用的是 aligned(64)，因为「规范文字写的是 64 字节」。
+ *
+ * 观察到的现象正好符合这个猜测：
+ *   DCBAAP / ERSTBA 写进去了（控制器宽松）
+ *   CRCR / ERSTSZ / ERDP / CONFIG 读回 0
+ * 而写条件（HCH=1 / CNR=0）全程满足，所以不是「被忽略」。
+ * 先试对齐 —— 一次只改这一个变量。 */
+static volatile tnd_u64 gDcbaa[64]                __attribute__((aligned(4096)));
+static volatile tnd_u8  gCmdRing[RING_TRBS * 16]  __attribute__((aligned(4096)));
+static volatile tnd_u8  gErst[64]                 __attribute__((aligned(4096)));
+static volatile tnd_u8  gEvtRing[RING_TRBS * 16]  __attribute__((aligned(4096)));
 
+/* 每次写前后都看一眼 USBSTS —— 规范说 CNR=1（控制器没准备好）或者
+ * HCH=0（不在 halted）的时候，这些寄存器的写会被**忽略**。
+ * 上一轮只知道「写之前 HCH=1」，不知道写的那一刻是什么状态。 */
+static void show_sts(tnd_u64 op, const char *tag) {
+    tnd_u32 s = *(volatile tnd_u32 *)(tnd_size)(op + 0x04);
+    tnd_printf("  [usb]     sts[%s]=%x HCH=%d CNR=%d\n",
+               tag, (unsigned)s, s & 1, (s >> 11) & 1);
+}
 static void wr32op(tnd_u64 op, tnd_u32 o, tnd_u32 v) { *(volatile tnd_u32 *)(tnd_size)(op + o) = v; }
 static tnd_u32 rd32op(tnd_u64 op, tnd_u32 o) { return *(volatile tnd_u32 *)(tnd_size)(op + o); }
 static void wr64op(tnd_u64 op, tnd_u32 o, tnd_u64 v) { *(volatile tnd_u64 *)(tnd_size)(op + o) = v; }
@@ -118,12 +137,17 @@ static int xhci_start(tnd_u64 op) {
      * **每次写完立刻读回**，第一处对不上的就是答案。 */
     tnd_printf("  [usb]   HCH before writes = %d\n", (rd32op(op, OP_USBSTS) & STS_HCH) ? 1 : 0);
     for (i = 0; i < 64; i++) gDcbaa[i] = 0;
+    show_sts(op, "before DCBAAP");
     wr64op(op, OP_DCBAAP, (tnd_u64)(tnd_size)gDcbaa);
+    show_sts(op, "after DCBAAP");
     tnd_printf("  [usb]   DCBAAP  write %p -> read %p\n",
                (tnd_size)gDcbaa, (tnd_size)rd64(gCtx.base, (tnd_u32)gCtx.caplen + OP_DCBAAP));
     {
         tnd_u32 maxSlots = rd32op(gCtx.base, 0x04) & 0xFF;   /* HCSPARAMS1，能力区 */
+        tnd_printf("  [usb]     CONFIG before = %x\n", (unsigned)rd32op(op, OP_CONFIG));
+        show_sts(op, "before CONFIG");
         wr32op(op, OP_CONFIG, maxSlots);
+        show_sts(op, "after CONFIG");
         tnd_printf("  [usb]   CONFIG  write %d -> read %d\n",
                    (int)maxSlots, (int)rd32op(op, OP_CONFIG));
     }
@@ -144,7 +168,9 @@ static int xhci_start(tnd_u64 op) {
     wr64op(op, OP_ERSTBA, (tnd_u64)(tnd_size)gErst);
     tnd_printf("  [usb]   ERSTBA  write %p -> read %p\n",
                (tnd_size)gErst, (tnd_size)rd64(gCtx.base, (tnd_u32)gCtx.caplen + OP_ERSTBA));
+    show_sts(op, "before ERSTSZ");
     wr32op(op, OP_ERSTSZ, 1);
+    show_sts(op, "after ERSTSZ");
     tnd_printf("  [usb]   ERSTSZ  write 1 -> read %d\n", (int)rd32op(op, OP_ERSTSZ));
     wr64op(op, OP_ERDP, (tnd_u64)(tnd_size)gEvtRing);
     tnd_printf("  [usb]   ERDP    write %p -> read %p\n",
