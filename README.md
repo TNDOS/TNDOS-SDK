@@ -171,9 +171,35 @@ TNX 程序编译目标 `x86_64-unknown-none` 用 System V ABI（第一个参数�
 
 ## 关于头文件副本
 
-`include/` 里的 `tnx.h` / `tnd_api.h` / `efi.h` / `tnd_utf8.h` 在
-TNDOS-SysCore 里也有一份。**这是有意的**：SDK 必须自包含，
-否则「不需要内核源码」这句话就是假的。
+`include/` 里的几个头文件在 TNDOS-SysCore 的 `src/include/` 下也有一份。
+**这是有意的**：SDK 必须自包含，否则「不需要内核源码」这句话就是假的。
 
-代价是格式改动要同步两处。缓解办法是 **TNX 格式已冻结在 v1**，
-任何改动都必须先升 `TNX_VERSION` —— 那时同步是必然动作，不会漏。
+但要分清**两种**关系，原来这里笼统写成「同步」，精度不够：
+
+| 文件 | 关系 | 怎么维护 |
+|---|---|---|
+| `tnx.h` | **必须逐字节相同** | 改一处就要同步另一处 |
+| `tnd_api.h` | **必须逐字节相同** | 同上 —— 这是内核 API 契约 |
+| `tnd_utf8.h` | **必须逐字节相同** | 同上 |
+| `efi.h` | **SDK 版是内核版的严格子集** | 内核可以加（GOP、配置表……），SDK 不加 |
+
+### 这一条曾经漏过
+
+内核的 `tnx.h` 升到 **v1.1**（头 56 字节、多一个 `Machine`）之后，
+**SDK 这份还停在 v1.0**（头 48 字节），中间隔了一整代。
+当时没有代码 include 它，所以没出事 —— 但**它是能出事的**：
+照那份写解析器，段表会按错误的偏移去读。
+
+原文这里写的是「那时同步是必然动作，不会漏」。**事实证明会漏。**
+所以别指望「改的时候自然会想起来」，用命令查：
+
+```powershell
+# 三个必须相同的，哈希必须一致
+foreach ($f in 'tnx.h','tnd_api.h','tnd_utf8.h') {
+    $a = (Get-FileHash "src/include/$f" -Algorithm SHA256).Hash
+    $b = (Get-FileHash "repos/TNDOS-SDK/include/$f" -Algorithm SHA256).Hash
+    if ($a -ne $b) { Write-Host "** $f 不一致" -ForegroundColor Red }
+}
+```
+
+（`efi.h` 不在这条检查里 —— 它是子集关系，本来就该不同。）
