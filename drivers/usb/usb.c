@@ -85,7 +85,38 @@ static void *attach(const TND_DEVICE *dev) {
     if (hccp & 0x1) tnd_puts("  [usb] 64-bit addressing supported\n");
     if (hccp & 0x2) tnd_puts("  [usb] bandwidth negotiation supported\n");
 
-    tnd_puts("  [usb] device enumeration (rings, slots, TRBs) is the next step.\n");
+    /* --- 端口：看一眼每个口上插了什么 ---
+     *
+     * xHCI 的端口寄存器从 **运行时寄存器区 + 0x400** 开始，每个口 0x10 字节。
+     * PORTSC 的 bit0 是 CCS（当前连接状态）。
+     *
+     * **这一步不需要建命令环、不需要事件环** —— 只要控制器在跑就能读。
+     * 所以它是「设备枚举」之前最便宜的一步：先确认真的有东西连着，
+     * 再去建那一大套环和槽位。
+     *
+     * QEMU 里要用 -device usb-kbd 才会有设备，默认 q35 是没有 USB 的。 */
+    {
+        tnd_u64 op = gCtx.base + (tnd_u64)gCtx.caplen;
+        int connected = 0;
+
+        tnd_printf("  [usb] operational registers at %p\n", (tnd_size)op);
+        for (int i = 0; i < (int)gCtx.ports && i < 16; i++) {
+            tnd_u32 sc = rd(op, 0x400 + (tnd_u32)i * 0x10);
+            int ccs = sc & 1;
+            int ped = (sc >> 1) & 1;
+            int spd = (int)((sc >> 10) & 0xF);
+            if (ccs) connected++;
+            tnd_printf("  [usb] port %d: PORTSC=%x  %s%s  speed=%d\n",
+                       i + 1, (unsigned)sc,
+                       ccs ? "connected" : "empty",
+                       ped ? " enabled" : "", spd);
+        }
+        tnd_printf("  [usb] %d port(s) with a device\n", connected);
+        if (!connected)
+            tnd_puts("  [usb] nothing attached -- run qemu with -device usb-kbd\n");
+    }
+
+    tnd_puts("  [usb] slots, device contexts and descriptor reads are the next step.\n");
     return &gCtx;
 }
 
