@@ -38,6 +38,24 @@ typedef struct {
 
 static NVME_CTX gCtx;
 
+/* ####################################################################
+ * 这个变量的读写在两处做，是**实验留下来的**，别当成普通代码删掉。
+ *
+ *   tnx_main 里：读它、写它          -> **完全正常**（实测 gTouch 在 0x2001E60）
+ *   probe 里：  写它                -> **整个驱动 #GP**
+ *
+ * 结论：**不是那段内存的问题，是「在内核跨 ABI 回调进来的函数里写内存」的问题。**
+ *
+ * probe 由内核从 drv_scan 里回调（内核按 sysv_abi 调驱动窗口里的函数），
+ * 而 tnx_main 是驱动内部被 tnx_entry 调的 —— 两者唯一的区别就在这里。
+ *
+ * 已经排除掉的（每一步都只改一个变量、都真的跑起来看）：
+ *   对齐 / 映像大小 / BSS 体积 / 映像加载 / 驱动主体 / 存描述符 /
+ *   结构体布局（两份 tnd_api.h SHA256 一致）/ 「用不用栈」（两版栈帧一样）
+ * 收到最后这一句。
+ * #################################################################### */
+static volatile int gTouch;
+
 /* 认子类 0x0108（NVM）。**不是整个存储类** —— 那会把 AHCI 也认领了。 */
 static int probe(const TND_DEVICE *dev) {
     /* ####################################################################
@@ -83,7 +101,7 @@ static int probe(const TND_DEVICE *dev) {
      *
      * 下一步：把 A 版和 C 版各反汇编出来对比 probe 那几行。
      * #################################################################### */
-    { static volatile int gTouch; gTouch++; }
+    gTouch++;
     return dev->Type == TND_DRV_BLOCK && (dev->Class >> 8) == 0x0108;
 }
 
@@ -141,6 +159,12 @@ int tnx_main(void) {
     tnd_puts("\r\n  ================================================\r\n");
     tnd_puts("   NVMe -- find the controller ourselves\r\n");
     tnd_puts("  ================================================\r\n");
+    /* 实验的对照点：**在跨 ABI 回调之前**先读写一次同一段内存。
+     * 实测这里正常，而 probe 里写它会让整个驱动挂 —— 见上面 gTouch 的注释。 */
+    tnd_printf("  [nvme] gTouch at %p  value %d\n", (tnd_size)&gTouch, (int)gTouch);
+    gTouch = 7;
+    tnd_printf("  [nvme] wrote it, now %d\n", (int)gTouch);
+
     rc = tnd_api()->drv_register(&gDesc);
     tnd_printf("  drv_register : %d\n", rc);
     return rc;
