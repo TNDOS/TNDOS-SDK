@@ -41,6 +41,21 @@ typedef struct {
 
 static USB_CTX gCtx;
 
+/* ---- Address Device 要用的东西 ----
+ *
+ * 端口扫描时记下来的：设备插在哪个根端口、什么速度。
+ * slot context 的 dword1 bits 23:16 要填**根端口号**，QEMU 靠它找设备
+ * （xhci_lookup_uport：port = (slot_ctx[1] >> 16) & 0xFF）。 */
+static tnd_u32 gDevPort  = 0;
+static tnd_u32 gDevSpeed = 0;
+
+/* xHCI 的上下文都是 32 字节一格：
+ *   输入上下文  1 格输入控制 + 1 格 slot + 31 格 endpoint = 33 * 32 = 1056
+ *   设备上下文  1 格 slot + 31 格 endpoint                 = 32 * 32 = 1024
+ * 对齐到 64 字节 —— 规范要求上下文按 64 字节对齐。 */
+static volatile tnd_u8 gInCtx[2048]   __attribute__((aligned(64)));
+static volatile tnd_u8 gDevCtx[2048]  __attribute__((aligned(64)));
+
 /* 认串行总线类下面的 **USB 子类（0x0C03）**。
  *
  * **只看大类 0x0C 是不够的** —— SMBus 也是 0x0C（0x0C05），
@@ -132,6 +147,9 @@ static volatile tnd_u64 gDcbaa[64]                __attribute__((aligned(4096)))
 static volatile tnd_u8  gCmdRing[RING_TRBS * 16]  __attribute__((aligned(4096)));
 static volatile tnd_u8  gErst[64]                 __attribute__((aligned(4096)));
 static volatile tnd_u8  gEvtRing[RING_TRBS * 16]  __attribute__((aligned(4096)));
+/* EP0 的传输环。Address Device 要把它填进 EP0 上下文；
+ * 之后所有控制传输（GET_DESCRIPTOR 之类）都走在它上面。 */
+static volatile tnd_u8  gEp0Ring[RING_TRBS * 16]  __attribute__((aligned(64)));
 
 /* 每次写前后都看一眼 USBSTS —— 规范说 CNR=1（控制器没准备好）或者
  * HCH=0（不在 halted）的时候，这些寄存器的写会被**忽略**。
@@ -356,13 +374,19 @@ static void *attach(const TND_DEVICE *dev) {
             int ccs = sc & 1;
             int ped = (sc >> 1) & 1;
             int spd = (int)((sc >> 10) & 0xF);
-            if (ccs) connected++;
+            if (ccs) {
+                connected++;
+                if (!gDevPort) { gDevPort = (tnd_u32)(i + 1); gDevSpeed = (tnd_u32)spd; }
+            }
             tnd_printf("  [usb] port %d: PORTSC=%x  %s%s  speed=%d\n",
                        i + 1, (unsigned)sc,
                        ccs ? "connected" : "empty",
                        ped ? " enabled" : "", spd);
         }
         tnd_printf("  [usb] %d port(s) with a device\n", connected);
+        if (connected)
+            tnd_printf("  [usb] first device: port %d  speed=%d\n",
+                       (int)gDevPort, (int)gDevSpeed);
         if (!connected)
             tnd_puts("  [usb] nothing attached -- run qemu with -device usb-kbd\n");
     }
@@ -494,7 +518,7 @@ static tnd_u32 gEvtIdx = 0;    /* 下一个要消费的事件在第几格 */
 static tnd_u32 gSlot   = 0;    /* Enable Slot 拿到的槽位号 */
 
 /* 发一条命令并等它的完成事件。返回 1 = 拿到事件。 */
-static int xhci_cmd(tnd_u32 type, tnd_u64 param, int *ccode, int *slot) {
+static int xhci_cmd(tnd_u32 type, tnd_u64 param, tnd_u32 slotid, int *ccode, int *slot) {
     volatile tnd_u32 *trb = (volatile tnd_u32 *)(tnd_size)gCmdRing + gCmdIdx * 4;
     volatile tnd_u32 *e   = (volatile tnd_u32 *)(tnd_size)gEvtRing + gEvtIdx * 4;
     tnd_u64 rt    = gCtx.base + (tnd_u64)(*(volatile tnd_u32 *)(tnd_size)(gCtx.base + 0x18)) + 0x20;
@@ -506,7 +530,7 @@ static int xhci_cmd(tnd_u32 type, tnd_u64 param, int *ccode, int *slot) {
     trb[0] = (tnd_u32)(param & 0xFFFFFFFFu);
     trb[1] = (tnd_u32)(param >> 32);
     trb[2] = 0;
-    trb[3] = (type << 10) | 1u;                  /* 类型 + cycle=1 */
+    trb[3] = (type << 10) | (slotid << 24) | 1u;   /* 类型 + slot id(bits31:24) + cycle=1 */
 
     *(volatile tnd_u32 *)(tnd_size)(gCtx.base + dboff) = 0;   /* 命令门铃 */
 
@@ -523,6 +547,60 @@ static int xhci_cmd(tnd_u32 type, tnd_u64 param, int *ccode, int *slot) {
 
     gCmdIdx++;
     return 1;
+}
+
+/* ===================== Address Device =====================
+ *
+ * 给设备分一个 USB 地址，并让 EP0 跑起来。之后所有控制传输都走 EP0。
+ *
+ * **下面每个字段都是从 QEMU 的 xhci_address_slot / xhci_init_epctx 读出来的，
+ * 不是照规范字面推的：**
+ *
+ *   dcbaap[slotid]              = 设备上下文地址（**先写**，QEMU 从这里取 octx）
+ *   输入上下文 +0x00 dword0     = 0      （drop 标志）
+ *   输入上下文 +0x00 dword1     = 0x3    （add 标志：bit0=Slot, bit1=EP0）
+ *   输入上下文 +0x20（slot）     dword1 bits 23:16 = **根端口号**
+ *                                          （xhci_lookup_uport 靠它找设备）
+ *   输入上下文 +0x40（ep0）      dword1 bits 31:16 = 最大包长，bits 5:3 = EP 类型
+ *                               dword2 低 4 位会被 QEMU 掩掉，**bit0 是 DCS**
+ *                                          （xhci_init_epctx: ccs = ctx[2] & 1）
+ *
+ * EP 类型 4 = Control Bidirectional。高速设备（speed=3）的 EP0 最大包长 = 64。
+ * 命令 TRB 的 slot id 在 control 的 bits 31:24（TRB_CR_SLOTID_SHIFT = 24）。 */
+static int usb_address_device(tnd_u32 slotid) {
+    tnd_u32 *ic = (tnd_u32 *)(tnd_size)gInCtx;
+    tnd_u32 *sc, *ec;
+    tnd_size i;
+    int cc, sl;
+
+    for (i = 0; i < sizeof(gInCtx);   i++) gInCtx[i]   = 0;
+    for (i = 0; i < sizeof(gDevCtx);  i++) gDevCtx[i]  = 0;
+    for (i = 0; i < sizeof(gEp0Ring); i++) gEp0Ring[i] = 0;
+
+    gDcbaa[slotid] = (tnd_u64)(tnd_size)gDevCtx;      /* DCBAA[slot] = 设备上下文 */
+
+    ic[0] = 0;                                        /* drop = 无 */
+    ic[1] = 0x3u;                                     /* add  = Slot | EP0 */
+
+    sc = ic + 8;                                      /* slot context @ +0x20 */
+    sc[0] = 0;                                        /* Route String = 0（直连根端口） */
+    sc[1] = ((tnd_u32)gDevPort & 0xFFu) << 16;        /* 根端口号 @ bits 23:16 */
+    sc[2] = 0;
+    sc[3] = 0;                                        /* Slot State 由控制器填 */
+
+    ec = ic + 16;                                     /* EP0 context @ +0x40 */
+    ec[1] = (64u << 16) | (4u << 3);                  /* 包长 64；EP 类型 4 */
+    ec[2] = (tnd_u32)((tnd_u64)(tnd_size)gEp0Ring & 0xFFFFFFFFu) | 1u;   /* 环地址 + DCS=1 */
+    ec[3] = (tnd_u32)((tnd_u64)(tnd_size)gEp0Ring >> 32);
+    ec[4] = 8;                                        /* Average TRB Length */
+
+    cc = -1; sl = -1;
+    if (!xhci_cmd(11, (tnd_u64)(tnd_size)gInCtx, slotid, &cc, &sl))
+        return 0;
+
+    tnd_printf("  [usb]   context addr: in=%p out=%p  ring=%p\r\n",
+               (tnd_size)gInCtx, (tnd_size)gDevCtx, (tnd_size)gEp0Ring);
+    return cc == 1;
 }
 
 int tnx_main(void) {
@@ -542,13 +620,13 @@ int tnx_main(void) {
         tnd_puts("\r\n  [usb] COMMAND TEST\r\n");
 
         cc = -1; sl = -1;
-        if (xhci_cmd(23, 0, &cc, &sl))
+        if (xhci_cmd(23, 0, 0, &cc, &sl))
             tnd_printf("  [usb]   No-Op       -> ccode=%d slot=%d   (want ccode=1)\r\n", cc, sl);
         else
             tnd_puts("  [usb]   No-Op       -> ** no completion event **\r\n");
 
         cc = -1; sl = -1;
-        if (xhci_cmd(9, 0, &cc, &sl)) {
+        if (xhci_cmd(9, 0, 0, &cc, &sl)) {
             gSlot = sl;
             tnd_printf("  [usb]   Enable Slot -> ccode=%d slot=%d   (want ccode=1 slot=1)\r\n", cc, sl);
         } else {
@@ -556,6 +634,13 @@ int tnx_main(void) {
         }
 
         tnd_printf("  [usb]   slot kept for Address Device = %d\r\n", gSlot);
+
+        if (gSlot) {
+            if (usb_address_device(gSlot))
+                tnd_puts("  [usb]   Address Device -> OK (slot is now ADDRESSED)\r\n");
+            else
+                tnd_puts("  [usb]   Address Device -> ** FAILED or no event **\r\n");
+        }
     }
     return rc;
 }
