@@ -219,39 +219,78 @@ static void *attach(const TND_DEVICE *dev) {
     int r;
     (void)dev;
 
-    cmd(0xAD); cmd(0xA7);                  /* 先禁两个端口，免得初始化时乱塞 */
-    for (int i = 0; i < 32; i++) {         /* 清空输出缓冲 */
+    /* ================================================================
+     * i8042 初始化 —— **按通用标准来，不做机型特判**
+     *
+     * 标准顺序（每一本 8042 参考、每个 BIOS 都是这个次序）：
+     *
+     *   1  禁两个端口          0xAD(键盘) / 0xA7(鼠标)
+     *   2  清空输出缓冲        读 0x60 直到状态位 bit0 落下去
+     *   3  **控制器自检 0xAA**  期望回 0x55
+     *   4  读配置字节          0x20 -> 读 0x60
+     *   5  改 + 写回配置字节   0x60 -> 写 0x60
+     *   6  使能键盘            0xAE
+     *
+     * **第 3 步必须在第 4/5 步之前。** 0xAA 会把配置字节恢复成默认值 ——
+     * 先写配置再自检，等于刚写的东西被自己冲掉。之前就是这个次序，
+     * 后果是**翻译位被自检清掉**：键盘吐原始 Set 2 码、被当成 Set 1 查表，
+     * 症状是「键能读到但全是别的字符」。
+     *
+     * 配置字节的位（标准定义，逐位写清楚免得再记反）：
+     *
+     *   bit0 键盘中断使能      -> **0**（我们没有 IDT，不接中断）
+     *   bit1 鼠标中断使能      -> **0**
+     *   bit2 系统标志          -> 保留
+     *   bit3 **必须是 0**
+     *   bit4 **键盘时钟禁止**  -> **0 = 时钟使能**
+     *   bit5 **鼠标时钟禁止**  -> **0 = 时钟使能**
+     *   bit6 **扫描码翻译**    -> **1 = 开**（8042 把 Set 2 转成 Set 1）
+     *   bit7 **必须是 0**
+     *
+     * **bit4 之前写反了。** 代码里写的是 0x10、注释写着「键盘时钟开」，
+     * 而按标准 **1 是禁止** —— 那等于叫控制器停掉键盘时钟。
+     * 真机上这类"让控制器做反常动作"的写法最可能惊动笔记本 EC，
+     * 所以按标准改回 0。
+     * ================================================================
+     */
+    cmd(0xAD); cmd(0xA7);                  /* 1  禁两个端口 */
+    for (int i = 0; i < 32; i++) {         /* 2  清空输出缓冲 */
         if (!(inb(PS2_CMD) & ST_OUTB)) break;
         (void)inb(PS2_DATA);
     }
 
-    cmd(0x20);                             /* 读配置字节 */
-    if (!wait_read()) return 0;
-    cfg = inb(PS2_DATA);
-
-    /* 键盘中断关掉（我们没有 IDT）、键盘时钟开、
-     * **扫描码翻译打开**（bit6=1）—— 8042 会把键盘的 Set 2 码转成 Set 1，
-     * 而下面的表是 Set 1。
-     *
-     * 这一步漏掉的症状很迷惑：**键能读到，但全是别的字符** ——
-     * 因为拿到的是原始 Set 2 码，被当成 Set 1 去查表了。
-     * （第一次就是这么错的：敲 p 出来 ]。） */
-    cfg &= (unsigned char)~(0x01 | 0x02 | 0x20);
-    cfg |= (unsigned char)(0x10 | 0x40);
-    cmd(0x60); data(cfg);
-
-    cmd(0xAE);                             /* 使能键盘 */
-
-    cmd(0xAA);                             /* 自检：应该回 0x55 */
+    cmd(0xAA);                             /* 3  控制器自检：期望 0x55 */
     if (!wait_read()) return 0;
     r = inb(PS2_DATA);
     if (r != 0x55) {
-        tnd_printf("  [ps2] self-test returned 0x%x (expected 0x55)\n", r);
+        tnd_printf("  [ps2] controller self-test returned 0x%x (expected 0x55)\n", r);
         return 0;
     }
 
-    /* **把残留的 ACK 清掉。** 上面每条命令（0x60 / 0xAE / 0xAA）8042 都回一个
-     * 0xFA，再往后键盘自己还可能吐几个字节。不清的话它们会被当成按键，
+    cmd(0x20);                             /* 4  读配置字节 */
+    if (!wait_read()) return 0;
+    cfg = inb(PS2_DATA);
+    tnd_printf("  [ps2] config byte before: 0x%x\n", (unsigned)cfg);
+
+    /* 5  按标准改：关中断、开翻译、两个时钟都使能、保留 bit2、bit3/bit7 清零 */
+    cfg &= (unsigned char)~(0x01 | 0x02 | 0x10 | 0x20 | 0x08 | 0x80);
+    cfg |= (unsigned char)0x40;
+    cmd(0x60); data(cfg);
+
+    cmd(0xAE);                             /* 6  使能键盘 */
+
+    /* **把配置字节读回来核对。** 标准做法 —— 不核对就不知道它到底收没收到。
+     * 这一行在真机上是第一手证据：翻译位（0x40）没置上，键就会全是别的字符。 */
+    {
+        unsigned char back = 0;
+        cmd(0x20);
+        if (wait_read()) back = inb(PS2_DATA);
+        tnd_printf("  [ps2] config byte after : 0x%x  (want bit6=0x40 set, bit4=0)\n",
+                   (unsigned)back);
+    }
+
+    /* **把残留的 ACK 清掉。** 上面每条命令 8042 都回一个 0xFA，
+     * 再往后键盘自己还可能吐几个字节。不清的话它们会被当成按键，
      * 吃掉开头几次轮询 —— 症状是「刚装的驱动前几个键丢了」，很难查。 */
     for (int i = 0; i < 32; i++) {
         if (!(inb(PS2_CMD) & ST_OUTB)) break;
@@ -262,22 +301,12 @@ static void *attach(const TND_DEVICE *dev) {
     (void)mouse_init(&gCtx);
 
     /* ------------------------------------------------------------------
-     * **暂时不注册输入后端** —— 因为会和固件的键盘驱动抢同一个 8042。
+     * 注册输入后端。
      *
-     * 固件（OVMF 的 Ps2KeyboardDxe）也在轮询这个控制器。我们先接管的话，
-     * 它会把键抢走，症状是「正在敲的一串里**只有最后一个**到」。
-     * 实测：敲 keys 只到 s，敲 vol 只到 l —— 都是最后一个。
-     *
-     * 早先那个 4 秒演示是好的，因为那时 shell 不在读，8042 是我们独占的。
-     *
-     * 要真接管，得先让固件别再碰键盘 —— 那是 ExitBootServices 之后的事
-     * （或者想办法把固件的 ConIn 显式停掉）。**在那之前不注册**，
-     * 免得把一个能用的键盘搞坏。
-     *
-     * 内核侧的输入后端和 API 都已经就位，注册是一行的事。
-     * ----------------------------------------------------------------
-     * **现在注册了，而且是安全的** —— 内核那边改了取键的规矩
-     * （log.c 的 in_pollkey）：
+     * **为什么注册本身不会把键盘搞坏**：退出之前固件（OVMF 的
+     * Ps2KeyboardDxe）还在轮询同一个 8042，抢起来症状是「敲的一串里只有
+     * 最后一个到」（实测敲 keys 只到 s）。所以内核那边（log.c 的
+     * in_pollkey）按 Boot Services 在不在分岔：
      *
      *   Boot Services 还在  -> 仍然走固件的 ConIn（它会缓冲整串按键）
      *   Boot Services 没了  -> **才用这个后端**
@@ -316,9 +345,10 @@ int tnx_main(void) {
     }
     tnd_puts("  8042 self-test OK.\r\n");
     tnd_puts("  the driver is installed and owns the device.\r\n");
-    tnd_puts("  NOTE: it does **not** take over input yet -- the firmware\r\n");
-    tnd_puts("        keyboard driver polls the same 8042 and would win\r\n");
-    tnd_puts("        the race. see the comment in attach().\r\n");
+    tnd_puts("  input backend registered -- but it only takes effect AFTER\r\n");
+    tnd_puts("  ExitBootServices: until then the shell still reads the\r\n");
+    tnd_puts("  firmware ConIn (its driver buffers whole key runs; polling\r\n");
+    tnd_puts("  the 8042 directly would lose all but the last key).\r\n");
 
     /* 鼠标验证：轮询一段时间，把收到的包打出来。
      * 上限同时看「包数」和「迭代数」，免得没鼠标时死等。 */
