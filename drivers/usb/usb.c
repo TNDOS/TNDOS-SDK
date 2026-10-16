@@ -423,9 +423,17 @@ static void *attach(const TND_DEVICE *dev) {
          * **ERSTBA 恰好也是个 64 字节对齐的指针**，所以打出来的 0xE4100000
          * 看着完全像样，把「读错了」这件事盖住了。
          * 这就是为什么「读对了」这一步不能靠"值看起来合理"来判断。 */
-        tnd_u64 dcbaap = rd64(gCtx.base, (tnd_u32)gCtx.caplen + 0x18);
-        tnd_u32 hcsp1  = rd(gCtx.base, 0x04);                                 /* 能力区，对的 */
-        tnd_u32 cfg    = rd(gCtx.base, (tnd_u32)gCtx.caplen + 0x20);
+        /* **用 OP_* 宏，不要写裸字面量。**
+         * 这里原来是 caplen+0x18 / +0x20 —— 那是**修正前的旧偏移**：
+         *   +0x18 其实是 CRCR（真正的 DCBAAP 在 +0x30）
+         *   +0x20 其实没有寄存器（真正的 CONFIG 在 +0x38）
+         * 于是 dcbaap 拿到的是 CRCR 的值（一个看着像指针、但不对齐的垃圾），
+         * 再拿它当地址去读设备上下文 -> **#GP**。
+         * 之前没暴露只是因为那个垃圾值恰好落在可读内存里。 */
+        tnd_u64 op     = gCtx.base + (tnd_u64)gCtx.caplen;
+        tnd_u64 dcbaap = rd64(op, OP_DCBAAP);
+        tnd_u32 hcsp1  = rd(gCtx.base, 0x04);                    /* 能力区，对的 */
+        tnd_u32 cfg    = rd32op(op, OP_CONFIG);
         int maxSlots   = (int)(hcsp1 & 0xFF);
         int maxEn      = (int)(cfg & 0xFF);
         int found      = 0;
@@ -436,13 +444,14 @@ static void *attach(const TND_DEVICE *dev) {
         /* 顺便看一眼控制器在不在跑 —— RS 位（USBCMD bit0）。
          * 如果没在跑，下面的设备上下文就不该信。 */
         {
-            tnd_u32 usbcmd = rd(gCtx.base, (tnd_u32)gCtx.caplen + 0x00);
-            tnd_u32 usbsts = rd(gCtx.base, (tnd_u32)gCtx.caplen + 0x04);
-            tnd_u64 crcr   = rd64(gCtx.base, (tnd_u32)gCtx.caplen + 0x10);
-            /* ERSTBA 是 64 位，在 op+0x30（不是 0x2C —— 0x2C 是它的低半，
-             * 直接按 u64 读会跨到 ERDP 上去） */
-            tnd_u64 erstba = rd64(gCtx.base, (tnd_u32)gCtx.caplen + 0x30);
-            tnd_u32 erstsz = rd(gCtx.base, (tnd_u32)gCtx.caplen + 0x28);
+            /* 同样：全部走宏。**ERSTBA / ERSTSZ 在 Runtime 区，不在 op 区** ——
+             * 这是另一处曾经混用的地方。 */
+            tnd_u64 rt     = gCtx.base + (tnd_u64)(rd32op(gCtx.base, 0x18)) + 0x20;
+            tnd_u32 usbcmd = rd32op(op, OP_USBCMD);
+            tnd_u32 usbsts = rd32op(op, OP_USBSTS);
+            tnd_u64 crcr   = rd64(op, OP_CRCR);
+            tnd_u64 erstba = rd64(rt, RT_ERSTBA);
+            tnd_u32 erstsz = rd32op(rt, RT_ERSTSZ);
             tnd_printf("  [usb] USBCMD=%x (RS=%d)  USBSTS=%x (HCH=%d)\n",
                        (unsigned)usbcmd, usbcmd & 1,
                        (unsigned)usbsts, usbsts & 1);
@@ -450,37 +459,20 @@ static void *attach(const TND_DEVICE *dev) {
                        (tnd_size)crcr, (int)erstsz, (tnd_size)erstba);
         }
 
-        if (dcbaap && dcbaap != ~(tnd_u64)0) {
-            for (int s = 1; s <= maxSlots && s <= 32; s++) {
-                /* 数组每项占 64 字节（xHCI 要求 64 字节对齐），只用前 8 字节 */
-                tnd_u64 dc = 0;
-                tnd_u32 dw1, dw3, speed, port, state;
-
-                for (int b = 0; b < 8; b++)
-                    dc |= (tnd_u64)((volatile tnd_u8 *)(tnd_size)(dcbaap + (tnd_u64)s * 64))[b] << (8 * b);
-                if (!dc) continue;
-
-                /* Slot Context 就在设备上下文开头 */
-                dw1   = *(volatile tnd_u32 *)(tnd_size)(dc + 4);
-                dw3   = *(volatile tnd_u32 *)(tnd_size)(dc + 12);
-                speed = (dw3 >> 20) & 0xF;
-                port  = (dw1 >> 16) & 0xFF;
-                state = (dw3 >> 27) & 0x1F;
-
-                tnd_printf("  [usb] slot %d: dc=%p  port=%d  speed=%d  state=%d%s\n",
-                           s, (tnd_size)dc, (int)port, (int)speed, (int)state,
-                           state == 3 ? "  (configured)" : "");
-                found++;
-            }
-        }
-        /* 用**正确偏移**读出来的三个寄存器，一致地说明同一件事：
-         *   MaxSlotsEn(op+0x20) = 0   没有使能的槽位
-         *   CRCR      (op+0x10) = 0   命令环没了
-         *   ERSTSZ    (op+0x28) = 0   事件环段表没了
-         * 固件的 xHCI 驱动**彻底拆掉了它的软件状态**。
-         * 端口还保持 PED 是硬件行为，不代表固件还占着。
-         * -> 命令环、事件环、设备上下文、槽位，全都要我们自己建。 */
-        tnd_printf("  [usb] %d slot(s) already set up by the firmware\n", found);
+        /* **这里曾经有一个循环：读固件的 DCBAA，再按它给的指针去读设备上下文。**
+         * 删掉的原因有两条，任何一条都够：
+         *
+         *   1  **不安全。** 那是另一个驱动的内存，指针随时可能失效 ——
+         *      实测就在读设备上下文的那条指令上 #GP 了。
+         *   2  **没必要。** 我们刚把固件的驱动摘掉（tnd_pci_own），
+         *      马上又要复位控制器、整套餐环自己建一遍。它留下什么与我们无关。
+         *
+         * **不碰别的驱动的内存。** 寄存器读出来看看就够了。 */
+        (void)maxSlots;
+        (void)dcbaap;
+        (void)found;
+        /* 三个寄存器一致地说明：固件那套软件状态不用管了 ——
+         * 命令环、事件环、设备上下文、槽位，全都要我们自己建。 */
     }
 
     /* --- 建环并启动 --- */
