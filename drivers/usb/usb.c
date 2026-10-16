@@ -475,6 +475,56 @@ static const TND_DRIVER_DESC gDesc = {
     probe, attach, detach
 };
 
+/* ================= 命令环 / 事件环的下标 =================
+ *
+ * 两个环都是**环形**的：
+ *
+ *   命令环  控制器每处理一条命令，自己的 dequeue 就往前挪一格。
+ *           **所以我们不能每次都写第 0 格** —— 写第 0 格的话，第二条命令
+ *           根本不在控制器要读的位置上，敲了门铃也毫无反应。
+ *           第一次就是这么错的：第二条命令发出去，屏幕上什么都没有。
+ *
+ *   事件环  控制器一格一格往后写，我们也得一格一格往后读，
+ *           读完**推进 ERDP** 告诉它我们已经消费到哪了。
+ *
+ * cycle 位：本轮（两条命令，不绕圈）生产者的 cycle state 一直是 1，
+ * 所以命令 TRB 和事件 TRB 都判 bit0 == 1 就够了。绕圈时才需要翻转。 */
+static tnd_u32 gCmdIdx = 0;    /* 下一条命令写在命令环的第几格 */
+static tnd_u32 gEvtIdx = 0;    /* 下一个要消费的事件在第几格 */
+static tnd_u32 gSlot   = 0;    /* Enable Slot 拿到的槽位号 */
+
+/* 发一条命令并等它的完成事件。返回 1 = 拿到事件。 */
+static int xhci_cmd(tnd_u32 type, tnd_u64 param, int *ccode, int *slot) {
+    volatile tnd_u32 *trb = (volatile tnd_u32 *)(tnd_size)gCmdRing + gCmdIdx * 4;
+    volatile tnd_u32 *e   = (volatile tnd_u32 *)(tnd_size)gEvtRing + gEvtIdx * 4;
+    tnd_u64 rt    = gCtx.base + (tnd_u64)(*(volatile tnd_u32 *)(tnd_size)(gCtx.base + 0x18)) + 0x20;
+    tnd_u32 dboff = *(volatile tnd_u32 *)(tnd_size)(gCtx.base + 0x14);
+    long i;
+
+    if (gCmdIdx >= RING_TRBS || gEvtIdx >= RING_TRBS) return 0;   /* 本轮不会走到 */
+
+    trb[0] = (tnd_u32)(param & 0xFFFFFFFFu);
+    trb[1] = (tnd_u32)(param >> 32);
+    trb[2] = 0;
+    trb[3] = (type << 10) | 1u;                  /* 类型 + cycle=1 */
+
+    *(volatile tnd_u32 *)(tnd_size)(gCtx.base + dboff) = 0;   /* 命令门铃 */
+
+    for (i = 0; i < 4000000L; i++) if (e[3] & 1u) break;
+    if (!(e[3] & 1u)) return 0;
+
+    if (ccode) *ccode = (int)((e[2] >> 24) & 0xff);
+    if (slot)  *slot  = (int)((e[3] >> 24) & 0xff);
+
+    /* 消费掉这一格，并告诉控制器我们读到哪了 */
+    e[0] = 0; e[1] = 0; e[2] = 0; e[3] = 0;
+    gEvtIdx++;
+    wr64split(rt, RT_ERDP, (tnd_u64)(tnd_size)gEvtRing + (tnd_u64)(gEvtIdx * 16));
+
+    gCmdIdx++;
+    return 1;
+}
+
 int tnx_main(void) {
     int rc;
     tnd_puts("\r\n  ================================================\r\n");
@@ -483,28 +533,29 @@ int tnx_main(void) {
     rc = tnd_api()->drv_register(&gDesc);
     tnd_printf("  drv_register : %d\n", rc);
 
-    /* 门铃测试：验证清掉 INTE 之后，敲门铃还会不会把访客带进固件。 */
+    /* ---------- 命令测试 ----------
+     * No-Op(23) 自检通路；Enable Slot(9) 是第一条**真**命令，应该回一个槽位号。
+     * 类型号取自 QEMU 的 TRBType 枚举原文：CR_NOOP=23, CR_ENABLE_SLOT=9。 */
     {
-        volatile tnd_u32 *cmd = (volatile tnd_u32 *)(tnd_size)gCmdRing;
-        volatile tnd_u32 *evt = (volatile tnd_u32 *)(tnd_size)gEvtRing;
-        tnd_u32 dboff = *(volatile tnd_u32 *)(tnd_size)(gCtx.base + 0x14);
-        long i;
-        int got = 0;
+        int cc, sl;
 
-        tnd_puts("\r\n  [usb] DOORBELL TEST (INTE cleared)\r\n");
-        tnd_printf("  [usb]   DBOFF=%x\r\n", (unsigned)dboff);
-        cmd[3] = ((tnd_u32)23 << 10) | 1u;      /* CR_NOOP, cycle=1 */
-        tnd_puts("  [usb]   TRB posted\r\n");
-        *(volatile tnd_u32 *)(tnd_size)(gCtx.base + dboff) = 0;
-        tnd_puts("  [usb]   doorbell rung\r\n");
-        for (i = 0; i < 4000000L; i++) if (evt[3] & 1u) { got = 1; break; }
-        tnd_printf("  [usb]   got=%d  evt[3]=%p  evt[2]=%p\r\n",
-                   got, (tnd_u64)evt[3], (tnd_u64)evt[2]);
-        if (got)
-            tnd_printf("  [usb]   type=%d ccode=%d slot=%d\r\n",
-                       (int)((evt[3] >> 10) & 0x3f), (int)((evt[2] >> 24) & 0xff),
-                       (int)((evt[3] >> 24) & 0xff));
-        tnd_puts("  [usb] DOORBELL TEST done\r\n");
+        tnd_puts("\r\n  [usb] COMMAND TEST\r\n");
+
+        cc = -1; sl = -1;
+        if (xhci_cmd(23, 0, &cc, &sl))
+            tnd_printf("  [usb]   No-Op       -> ccode=%d slot=%d   (want ccode=1)\r\n", cc, sl);
+        else
+            tnd_puts("  [usb]   No-Op       -> ** no completion event **\r\n");
+
+        cc = -1; sl = -1;
+        if (xhci_cmd(9, 0, &cc, &sl)) {
+            gSlot = sl;
+            tnd_printf("  [usb]   Enable Slot -> ccode=%d slot=%d   (want ccode=1 slot=1)\r\n", cc, sl);
+        } else {
+            tnd_puts("  [usb]   Enable Slot -> ** no completion event **\r\n");
+        }
+
+        tnd_printf("  [usb]   slot kept for Address Device = %d\r\n", gSlot);
     }
     return rc;
 }
