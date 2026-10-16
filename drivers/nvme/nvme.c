@@ -18,16 +18,48 @@
  * ==========================================================================*/
 #include "tndrt.h"
 
+/* **偏移取自 QEMU 的 NvmeBar 结构（include/block/nvme.h），不是凭记忆写的。**
+ *
+ *   typedef struct QEMU_PACKED NvmeBar {
+ *       uint64_t cap;        // 0x00
+ *       uint32_t vs;         // 0x08
+ *       uint32_t intms;      // 0x0C
+ *       uint32_t intmc;      // 0x10
+ *       uint32_t cc;         // 0x14
+ *       uint8_t  rsvd24[4];  // 0x18   <-- **4 字节保留**
+ *       uint32_t csts;       // 0x1C   <-- **不是 0x18**
+ *       uint32_t nssr;       // 0x20
+ *       uint32_t aqa;        // 0x24   <-- **不是 0x20**
+ *       uint64_t asq;        // 0x28
+ *       uint64_t acq;        // 0x30
+ *   };
+ *
+ * 这个结构体在 0x18 处有 4 字节保留 —— CC(4) 之后先垫 4 字节才轮到 CSTS。
+ * **本驱动前几版把 CSTS 写成 0x18、AQA 写成 0x20，两处都错**：
+ *   - 读 0x18 是保留字节，**永远返回 0** -> 「RDY 起不来」是个假象
+ *   - 写 0x20 打到了 **NSSR** 上 -> 触发一次 NVM 子系统复位，把寄存器清光
+ * 于是现象是「AQA 读回 0、CSTS 一直是 0、EN 好像没生效」——
+ * 三条互相矛盾的说法其实是同一个偏移错误。 */
 #define NVME_CAP   0x0000
 #define NVME_VS    0x0008
 #define NVME_CC    0x0014
-#define NVME_CSTS  0x0018
-#define NVME_AQA   0x0020
+#define NVME_CSTS  0x001C      /* <- 0x18 是保留 */
+#define NVME_NSSR  0x0020      /* **只读不写**：写它会复位整个子系统 */
+#define NVME_AQA   0x0024      /* <- 0x20 是 NSSR */
 #define NVME_ASQ   0x0028
 #define NVME_ACQ   0x0030
 
 static tnd_u32 rd32(tnd_u64 b, tnd_u32 o) { return *(volatile tnd_u32 *)(tnd_size)(b + o); }
 static tnd_u64 rd64(tnd_u64 b, tnd_u32 o) { return *(volatile tnd_u64 *)(tnd_size)(b + o); }
+static void wr32(tnd_u64 b, tnd_u32 o, tnd_u32 v) { *(volatile tnd_u32 *)(tnd_size)(b + o) = v; }
+static void wr64(tnd_u64 b, tnd_u32 o, tnd_u64 v) { *(volatile tnd_u64 *)(tnd_size)(b + o) = v; }
+/* 前置声明：这三个定义在 attach 后面（管理队列那一段），
+ * 但 attach 要用它们。C 不认识后面才出现的东西。 */
+static void rd_str(tnd_u32 off, int len, char *out);
+static int  nvme_enable(void);
+static int  nvme_admin(tnd_u8 opcode, tnd_u32 nsid, tnd_u32 cdw10, tnd_u32 cdw11,
+                       tnd_u64 prp1, tnd_u32 *result);
+static tnd_u32 db_stride(void);
 
 typedef struct {
     tnd_u64 base;
@@ -37,6 +69,23 @@ typedef struct {
 } NVME_CTX;
 
 static NVME_CTX gCtx;
+
+/* ------------------------------------------------ 管理队列的存储（前置）
+ *
+ * 提交队列项 **64 字节**，完成队列项 **16 字节**，两个缓冲都必须 **4KB 对齐**。
+ * 管理队列只有一对，固定编号 0。
+ *
+ * 放在这里而不是和函数放一起，是因为 attach 要用到它们的地址（打印 + 命令）。
+ * 函数可以靠前置声明解决，**变量不行**。 */
+#define AQ_DEPTH 4
+
+static volatile tnd_u8 gAsq[AQ_DEPTH * 64] __attribute__((aligned(4096)));
+static volatile tnd_u8 gAcq[AQ_DEPTH * 16] __attribute__((aligned(4096)));
+static volatile tnd_u8 gIdBuf[4096]        __attribute__((aligned(4096)));
+
+static tnd_u32 gSqTail, gCqHead, gCqPhase, gCid;
+
+static tnd_u32 db_stride(void) { return 4u << ((gCtx.cap >> 32) & 0xF); }
 
 /* ####################################################################
  * 这个变量的读写在两处做，是**实验留下来的**，别当成普通代码删掉。
@@ -154,8 +203,176 @@ static void *attach(const TND_DEVICE *dev) {
     if (csts & 1) tnd_puts("  [nvme] CSTS.RDY is set (controller already enabled)\n");
     else          tnd_puts("  [nvme] CSTS.RDY is clear (controller not enabled yet)\n");
 
-    tnd_puts("  [nvme] admin queues, IDENTIFY and I/O are the next step.\n");
+    /* ---------------------------------------------------------------- 建队列 */
+    tnd_puts("  [nvme] \r\n  [nvme] bringing the controller up (admin queues)...\r\n");
+    if (!nvme_enable()) {
+        tnd_puts("  [nvme] ** controller never came ready (CSTS.RDY stayed 0) **\r\n");
+        return &gCtx;
+    }
+    tnd_printf("  [nvme] ready: cc=%x csts=%x\r\n",
+               (unsigned)rd32(gCtx.base, NVME_CC), (unsigned)rd32(gCtx.base, NVME_CSTS));
+    tnd_printf("  [nvme] ASQ=%p ACQ=%p  depth %d  doorbell stride %d\r\n",
+               (tnd_size)gAsq, (tnd_size)gAcq, (int)AQ_DEPTH, (int)db_stride());
+
+    /* ------------------------------------------------- IDENTIFY Controller
+     * CNS=1 取控制器信息，4096 字节。型号在偏移 0x14（40 字节）。 */
+    {
+        char sn[64], mn[64], fr[64];
+        tnd_u32 k;
+        for (k = 0; k < 4096; k++) gIdBuf[k] = 0;
+
+        tnd_puts("  [nvme] IDENTIFY controller (CNS=1)...\r\n");
+        if (nvme_admin(0x06, 0, 1, 0, (tnd_u64)(tnd_size)gIdBuf, 0)) {
+            rd_str(0x04, 20, sn);      /* SN：序列号 */
+            rd_str(0x14, 40, mn);      /* MN：型号 */
+            rd_str(0x24,  8, fr);      /* FR：固件版本 */
+            tnd_printf("  [nvme]   model    : %s\r\n", mn);
+            tnd_printf("  [nvme]   serial   : %s\r\n", sn);
+            tnd_printf("  [nvme]   firmware : %s\r\n", fr);
+            tnd_puts("  [nvme] ** IDENTIFY CONTROLLER OK **\r\n");
+        } else {
+            tnd_puts("  [nvme]   IDENTIFY controller FAILED\r\n");
+        }
+    }
+
+    /* -------------------------------------------------- IDENTIFY Namespace
+     * CNS=0 取 namespace 信息（NSID=1）。开头 24 字节是三个 u64：
+     *   0x00 NSZE 容量（以 LBA 计）  0x08 NCAP  0x10 NUSE
+     * 块大小在 LBAF[0]（偏移 0x80）的 bits 15:0——**存的是对数值**。 */
+    {
+        tnd_u32 k;
+        for (k = 0; k < 4096; k++) gIdBuf[k] = 0;
+
+        tnd_puts("  [nvme] IDENTIFY namespace (NSID=1)...\r\n");
+        if (nvme_admin(0x06, 1, 0, 0, (tnd_u64)(tnd_size)gIdBuf, 0)) {
+            tnd_u64 nsze = 0;
+            tnd_u32 lbads;
+            for (k = 0; k < 8; k++) nsze |= (tnd_u64)gIdBuf[k] << (8 * k);
+            lbads = (tnd_u32)gIdBuf[0x80] | ((tnd_u32)gIdBuf[0x81] << 8);
+
+            tnd_printf("  [nvme]   namespace size : %u LBAs\r\n", (unsigned)nsze);
+            tnd_printf("  [nvme]   LBA size       : %d bytes (2^%d)\r\n",
+                       (int)(1u << lbads), (int)lbads);
+            if (lbads >= 9 && lbads <= 20)
+                tnd_printf("  [nvme]   capacity       : %u MB\r\n",
+                           (unsigned)((nsze * (1u << lbads)) >> 20));
+            tnd_puts("  [nvme] ** IDENTIFY NAMESPACE OK **\r\n");
+            tnd_puts("  [nvme] \r\n  [nvme] ** NVMe CONTROLLER IS OURS **\r\n");
+        } else {
+            tnd_puts("  [nvme]   IDENTIFY namespace FAILED\r\n");
+        }
+    }
     return &gCtx;
+}
+
+/* ===================== 管理队列（Admin Queue）=====================
+ *
+ * NVMe 的一切都从两个环开始：提交队列（SQ）和完成队列（CQ）。
+ * 管理队列**只有一对**，固定编号 0；I/O 队列才是 1..N。
+ *
+ * 提交队列项 **64 字节**，完成队列项 **16 字节**，两个缓冲都必须 **4KB 对齐**。
+ *
+ * **顺序上有一条硬规矩**：AQA / ASQ / ACQ 必须在 **CC.EN = 1 之前**写好 ——
+ * 控制器使能的那一刻就去读它们。先使能再填，它读到的就是空的。
+ *
+ * 门铃在 0x1000 往后：每个队列两个（SQ 的 tail、CQ 的 head），
+ * 间隔 = 4 << DSTRD 字节。0 号队列的两个门铃就是 0x1000 和 0x1000 + 间隔。
+ * **门铃写的是下标本身**，不是地址。 */
+/* 使能控制器。返回 1 = CSTS.RDY 起来了。 */
+static int nvme_enable(void) {
+    long i;
+    tnd_u32 k;
+
+    /* --- 1  先关掉。固件可能停在「EN=1 但 RDY=0」这种中间态（本机实测就是这样），
+     * 直接往下走会对着一个没准备好的控制器发命令。 --- */
+    wr32(gCtx.base, NVME_CC, rd32(gCtx.base, NVME_CC) & ~1u);
+    for (i = 0; i < 20000000L; i++)
+        if (!(rd32(gCtx.base, NVME_CSTS) & 1u)) break;
+    tnd_printf("  [nvme]   after EN=0: cc=%x csts=%x\r\n",
+               (unsigned)rd32(gCtx.base, NVME_CC), (unsigned)rd32(gCtx.base, NVME_CSTS));
+
+    /* --- 2  曾经在这里试过 CC.NSSR（控制器复位，bit14）。**去掉了。**
+     *
+     * 实测：置上之后 CC 读回 0x400 —— **NSSR 一直没自清**，而规范说控制器
+     * 复位完成后会把它清回 0。更糟的是下一次读 AQA 拿到 **0**：
+     * 也就是说复位在 QEMU 里是**异步**的，它在我写完 AQA 之后才真正把
+     * 寄存器清掉，把我的写入抹了。
+     *
+     * 结论：**这一步不该在这里做。** 清 EN 已经足以回到已知状态。 */
+    (void)i;
+
+    for (k = 0; k < (tnd_u32)sizeof(gAsq); k++) gAsq[k] = 0;
+    for (k = 0; k < (tnd_u32)sizeof(gAcq); k++) gAcq[k] = 0;
+    gSqTail = 0; gCqHead = 0; gCqPhase = 1; gCid = 0;   /* 完成队列的相位从 1 开始 */
+
+    /* AQA：ASQS 在 bits 11:0，ACQS 在 bits 27:16，都是「深度-1」 */
+    wr32(gCtx.base, NVME_AQA, (AQ_DEPTH - 1) | ((tnd_u32)(AQ_DEPTH - 1) << 16));
+    wr64(gCtx.base, NVME_ASQ, (tnd_u64)(tnd_size)gAsq);
+    wr64(gCtx.base, NVME_ACQ, (tnd_u64)(tnd_size)gAcq);
+
+    /* CC：EN | CSS=0(NVM) | MPS=0(4KB) | AMS=0 | IOSQES=6(2^6=64) | IOCQES=4(2^4=16) */
+    wr32(gCtx.base, NVME_CC, 1u | (6u << 16) | (4u << 20));
+
+    /* 写下去之后立刻读回来 —— 「写进去的值读不回来」和「读得回来但不理你」
+     * 是两回事，先分清。 */
+    tnd_printf("  [nvme]   aqa=%x asq=%p acq=%p cc=%x\r\n",
+               (unsigned)rd32(gCtx.base, NVME_AQA), (tnd_size)rd64(gCtx.base, NVME_ASQ),
+               (tnd_size)rd64(gCtx.base, NVME_ACQ), (unsigned)rd32(gCtx.base, NVME_CC));
+
+    for (i = 0; i < 20000000L; i++)
+        if (rd32(gCtx.base, NVME_CSTS) & 1u) return 1;
+    tnd_printf("  [nvme]   RDY never came: csts=%x\r\n", (unsigned)rd32(gCtx.base, NVME_CSTS));
+    return 0;
+}
+
+/* 发一条管理命令并等完成。返回 1 = 成功，*result 收 CQE 的 dword0。 */
+static int nvme_admin(tnd_u8 opcode, tnd_u32 nsid, tnd_u32 cdw10, tnd_u32 cdw11,
+                      tnd_u64 prp1, tnd_u32 *result) {
+    volatile tnd_u32 *sq = (volatile tnd_u32 *)(tnd_size)gAsq + (tnd_size)gSqTail * 16;
+    tnd_u32 cid = ++gCid;
+    long i;
+
+    sq[0]  = (tnd_u32)opcode | (cid << 16);   /* opcode 在 bits 7:0，CID 在 bits 31:16 */
+    sq[1]  = nsid;
+    sq[2]  = 0; sq[3]  = 0;                   /* 保留 */
+    sq[4]  = 0; sq[5]  = 0;                   /* MPTR */
+    sq[6]  = (tnd_u32)(prp1 & 0xFFFFFFFFu);   /* PRP1：数据缓冲物理地址 */
+    sq[7]  = (tnd_u32)(prp1 >> 32);
+    sq[8]  = 0; sq[9]  = 0;                   /* PRP2 */
+    sq[10] = cdw10; sq[11] = cdw11;
+    sq[12] = 0; sq[13] = 0; sq[14] = 0; sq[15] = 0;
+
+    gSqTail = (gSqTail + 1u) % AQ_DEPTH;
+    wr32(gCtx.base, 0x1000, gSqTail);         /* SQ0 tail doorbell */
+
+    for (i = 0; i < 20000000L; i++) {
+        volatile tnd_u32 *cq = (volatile tnd_u32 *)(tnd_size)gAcq + (tnd_size)gCqHead * 4;
+        tnd_u32 dw3 = cq[3];
+        /* CQE dword3：bits 15:0 = CID，bits 31:16 = 状态。
+         * 状态字段的 **bit0 是相位位（P）**，bits 15:1 才是状态码。 */
+        if (((dw3 >> 16) & 1u) == gCqPhase) {
+            tnd_u32 st = (dw3 >> 17) & 0x7Fu;
+            if (result) *result = cq[0];
+            gCqHead++;
+            if (gCqHead >= AQ_DEPTH) { gCqHead = 0; gCqPhase ^= 1u; }
+            wr32(gCtx.base, 0x1000 + db_stride(), gCqHead);   /* CQ0 head doorbell */
+            if (st) { tnd_printf("  [nvme]   completion status %d\n", (int)st); return 0; }
+            return 1;
+        }
+    }
+    tnd_puts("  [nvme]   ** no completion -- controller did not answer **\n");
+    return 0;
+}
+
+/* 把 gIdBuf 里的一段定长 ASCII 打出来（去掉尾部空格） */
+static void rd_str(tnd_u32 off, int len, char *out) {
+    int i;
+    for (i = 0; i < len && i < 63; i++) {
+        char c = (char)gIdBuf[off + i];
+        out[i] = (c >= 32 && c < 127) ? c : ' ';
+    }
+    while (i > 0 && out[i - 1] == ' ') i--;
+    out[i] = 0;
 }
 
 static void detach(void *ctx) { (void)ctx; }
