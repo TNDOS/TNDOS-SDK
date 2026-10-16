@@ -585,6 +585,70 @@ static int xhci_cmd(tnd_u32 type, tnd_u64 param, tnd_u32 slotid, int *ccode, int
     return 0;
 }
 
+/* ===================== 控制传输：无数据阶段 =====================
+ *
+ * SET_CONFIGURATION 这种 wLength == 0 的控制传输**没有 Data 阶段** ——
+ * 只有 Setup 和 Status 两个 TRB。
+ *
+ * QEMU 的检查是「第一个是 Setup、最后一个是 Status」，两个 TRB 正好满足
+ *（xhci_handle_transfer: trb_setup 是 trb[0]、trb_status 是 trb[n-1]）。
+ *
+ * 状态阶段的方向：无数据阶段时它是 IN（主机->设备的控制传输用零长 IN 收尾）。
+ * QEMU 不检查 Status 的 DIR，但按规范摆对不吃亏。 */
+static int usb_control_nodata(tnd_u32 slotid, tnd_u8 bmReq, tnd_u8 bReq,
+                              tnd_u16 wValue, tnd_u16 wIndex) {
+    volatile tnd_u32 *t0 = (volatile tnd_u32 *)(tnd_size)gEp0Ring + gEp0Idx * 4;
+    volatile tnd_u32 *t1 = t0 + 4;
+    tnd_u64 rt    = gCtx.base + (tnd_u64)(*(volatile tnd_u32 *)(tnd_size)(gCtx.base + 0x18)) + 0x20;
+    tnd_u32 dboff = *(volatile tnd_u32 *)(tnd_size)(gCtx.base + 0x14);
+    tnd_u8  sp[8];
+    tnd_u64 setup = 0;
+    long i;
+    int k;
+
+    if (gEp0Idx + 2 > RING_TRBS) return 0;
+
+    sp[0] = bmReq; sp[1] = bReq;
+    sp[2] = (tnd_u8)(wValue & 0xFF);  sp[3] = (tnd_u8)((wValue >> 8) & 0xFF);
+    sp[4] = (tnd_u8)(wIndex & 0xFF);  sp[5] = (tnd_u8)((wIndex >> 8) & 0xFF);
+    sp[6] = 0; sp[7] = 0;                        /* wLength = 0 */
+    for (k = 0; k < 8; k++) setup |= ((tnd_u64)sp[k]) << (8 * k);
+
+    /* Setup */
+    t0[0] = (tnd_u32)(setup & 0xFFFFFFFFu);
+    t0[1] = (tnd_u32)(setup >> 32);
+    t0[2] = 8u;
+    t0[3] = (2u << 10) | (1u << 6) | 1u;          /* 类型2 + IDT + cycle */
+    /* Status（无数据阶段 -> 状态阶段是 IN） */
+    t1[0] = 0; t1[1] = 0; t1[2] = 0;
+    t1[3] = (4u << 10) | (1u << 16) | (1u << 5) | 1u;   /* 类型4 + DIR=IN + IOC */
+
+    *(volatile tnd_u32 *)(tnd_size)(gCtx.base + dboff + 4u * slotid) = 1u;
+
+    for (i = 0; i < 4000000L; i++) {
+        volatile tnd_u32 *e = (volatile tnd_u32 *)(tnd_size)gEvtRing + gEvtIdx * 4;
+        tnd_u32 ctl = e[3];
+        if ((ctl & 1u) != gEvtPcs) continue;
+
+        if (((ctl >> 10) & 0x3fu) == 32u) {       /* 32 = ER_TRANSFER */
+            tnd_printf("  [usb]     event: type=%d ccode=%d slot=%d ep=%d len=%d\r\n",
+                       (int)((ctl >> 10) & 0x3f), (int)((e[2] >> 24) & 0xff),
+                       (int)((ctl >> 24) & 0xff), (int)((ctl >> 16) & 0x1f),
+                       (int)(e[2] & 0xFFFFFF));
+            e[0] = 0; e[1] = 0; e[2] = 0; e[3] = 0;
+            evt_advance();
+            (void)rt;
+            gEp0Idx += 2;
+            return 1;
+        }
+        e[0] = 0; e[1] = 0; e[2] = 0; e[3] = 0;
+        evt_advance();
+    }
+    (void)rt;
+    gEp0Idx += 2;
+    return 0;
+}
+
 /* ===================== Address Device =====================
  *
  * 给设备分一个 USB 地址，并让 EP0 跑起来。之后所有控制传输都走 EP0。
@@ -777,6 +841,50 @@ int tnx_main(void) {
                 tnd_puts(")\r\n");
                 tnd_puts("  [usb] \r\n");
                 tnd_puts("  [usb] ** DEVICE DESCRIPTOR READ OVER EP0 ** \r\n");
+
+                /* --- 配置描述符 -------------------------------------------------
+                 * 先读 9 字节头部拿 wTotalLength，再按它读全。
+                 * **不能一次读死一个长度** —— 配置描述符里还挂着接口、HID、
+                 * 端点描述符，总长由设备说了算。 */
+                if (usb_control_in(gSlot, 0x02, 0, 9)) {
+                    int total = (int)(gDescBuf[2] | (gDescBuf[3] << 8));
+                    tnd_printf("  [usb]   config header: wTotalLength=%d  bNumInterfaces=%d\r\n",
+                               total, (int)gDescBuf[4]);
+                    if (total > 9 && total <= (int)sizeof(gDescBuf)) {
+                        if (usb_control_in(gSlot, 0x02, 0, (tnd_u32)total)) {
+                            int p = 0;
+                            /* 把描述符链走一遍：每项第 0 字节是长度、第 1 字节是类型 */
+                            while (p + 1 < total) {
+                                int bl = (int)gDescBuf[p];
+                                int bt = (int)gDescBuf[p + 1];
+                                if (bl < 2) break;
+                                if (bt == 4 && p + 8 < total)   /* 接口描述符 */
+                                    tnd_printf("  [usb]   iface: class=%d sub=%d proto=%d  endpoints=%d\r\n",
+                                               (int)gDescBuf[p + 5], (int)gDescBuf[p + 6],
+                                               (int)gDescBuf[p + 7], (int)gDescBuf[p + 4]);
+                                else if (bt == 5 && p + 6 < total)  /* 端点描述符 */
+                                    tnd_printf("  [usb]   endpoint: addr=%x  attr=%d  maxpkt=%d  interval=%d\r\n",
+                                               (int)gDescBuf[p + 2], (int)gDescBuf[p + 3],
+                                               (int)(gDescBuf[p + 4] | (gDescBuf[p + 5] << 8)),
+                                               (int)gDescBuf[p + 6]);
+                                p += bl;
+                            }
+                            tnd_puts("  [usb] ** CONFIG DESCRIPTOR READ ** \r\n");
+
+                            /* --- SET_CONFIGURATION(1) ---------------------------------
+                             * wLength=0 —— 走**无数据阶段**的那条路。 */
+                            tnd_puts("  [usb] SET_CONFIGURATION(1)...\r\n");
+                            if (usb_control_nodata(gSlot, 0x00, 0x09, 1, 0))
+                                tnd_puts("  [usb] ** DEVICE CONFIGURED ** \r\n");
+                            else
+                                tnd_puts("  [usb]   SET_CONFIGURATION -> ** FAILED ** \r\n");
+                        } else {
+                            tnd_puts("  [usb]   config (full) -> ** no event ** \r\n");
+                        }
+                    }
+                } else {
+                    tnd_puts("  [usb]   config header -> ** no event ** \r\n");
+                }
             } else {
                 tnd_puts("  [usb]   GET_DESCRIPTOR -> ** FAILED or no event **\r\n");
             }
