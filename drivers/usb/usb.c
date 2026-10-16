@@ -514,18 +514,48 @@ static const TND_DRIVER_DESC gDesc = {
  * cycle 位：本轮（两条命令，不绕圈）生产者的 cycle state 一直是 1，
  * 所以命令 TRB 和事件 TRB 都判 bit0 == 1 就够了。绕圈时才需要翻转。 */
 static tnd_u32 gCmdIdx = 0;    /* 下一条命令写在命令环的第几格 */
+static tnd_u32 gEp0Idx = 0;    /* EP0 传输环：下一个 TD 从第几格开始（每个 TD 占 3 格） */
+static volatile tnd_u8 gDescBuf[256] __attribute__((aligned(64)));
 static tnd_u32 gEvtIdx = 0;    /* 下一个要消费的事件在第几格 */
+/* 事件环**生产者**的 cycle 状态。环绕一圈它翻一次（QEMU: er_ep_idx 归零时 er_pcs 取反）。
+ * **不跟踪它就会「时通时不通」**：固件还在轮询 HID，几秒内能塞进几百个事件、
+ * 把 256 格的事件环绕一圈，之后它写的事件 cycle 全是 0，而只检查 bit0==1 的轮询
+ * 就再也匹配不上了。实测症状正是「同一条命令有时有完成事件、有时没有」。 */
+static tnd_u32 gEvtPcs = 1;
 static tnd_u32 gSlot   = 0;    /* Enable Slot 拿到的槽位号 */
 
 /* 发一条命令并等它的完成事件。返回 1 = 拿到事件。 */
+/* **事件环上不只有我们的事件。**
+ *
+ * 固件（OVMF 的 XhciDxe）还留着在途的 USB 传输；它们完成时，QEMU 会把
+ * ER_TRANSFER 事件写进 **interrupter 0 的事件环 —— 而那个环现在归我们**
+ * （我们改写了 ERSTBA / ERDP）。于是：
+ *
+ *   固件的事件插进来，把我们的完成事件顶掉
+ *   -> 表现是「同一条命令时通时不通」，看起来像随机
+ *
+ * 实测证据（QEMU trace）：
+ *   queue_event v 0, idx 58..62, **ER_TRANSFER**     <- 固件的，插在我们的前面
+ *   fetch_trb 0x2008000, CR_NOOP                     <- 我们的命令取到了
+ *   （但我们的 ER_COMMAND_COMPLETE 没有出现）
+ *
+ * 正确做法不是"盯下一格"，而是**在环上找属于这条命令的事件** ——
+ * 命令完成事件的 parameter 就是那条命令 TRB 的地址，可以精确匹配。
+ * 顺手把别人的事件消费掉。 */
+/* 消费掉当前这一格并推进。绕回环首时生产者的 cycle 会翻转 —— 跟着翻。 */
+static void evt_advance(void) {
+    gEvtIdx++;
+    if (gEvtIdx >= RING_TRBS) { gEvtIdx = 0; gEvtPcs ^= 1u; }
+}
+
 static int xhci_cmd(tnd_u32 type, tnd_u64 param, tnd_u32 slotid, int *ccode, int *slot) {
     volatile tnd_u32 *trb = (volatile tnd_u32 *)(tnd_size)gCmdRing + gCmdIdx * 4;
-    volatile tnd_u32 *e   = (volatile tnd_u32 *)(tnd_size)gEvtRing + gEvtIdx * 4;
+    tnd_u64 trbAddr = (tnd_u64)(tnd_size)gCmdRing + (tnd_u64)(gCmdIdx * 16);
     tnd_u64 rt    = gCtx.base + (tnd_u64)(*(volatile tnd_u32 *)(tnd_size)(gCtx.base + 0x18)) + 0x20;
     tnd_u32 dboff = *(volatile tnd_u32 *)(tnd_size)(gCtx.base + 0x14);
     long i;
 
-    if (gCmdIdx >= RING_TRBS || gEvtIdx >= RING_TRBS) return 0;   /* 本轮不会走到 */
+    if (gCmdIdx >= RING_TRBS) return 0;
 
     trb[0] = (tnd_u32)(param & 0xFFFFFFFFu);
     trb[1] = (tnd_u32)(param >> 32);
@@ -534,19 +564,33 @@ static int xhci_cmd(tnd_u32 type, tnd_u64 param, tnd_u32 slotid, int *ccode, int
 
     *(volatile tnd_u32 *)(tnd_size)(gCtx.base + dboff) = 0;   /* 命令门铃 */
 
-    for (i = 0; i < 4000000L; i++) if (e[3] & 1u) break;
-    if (!(e[3] & 1u)) return 0;
+    for (i = 0; i < 4000000L; i++) {
+        volatile tnd_u32 *e = (volatile tnd_u32 *)(tnd_size)gEvtRing + gEvtIdx * 4;
+        tnd_u32 ctl = e[3];
 
-    if (ccode) *ccode = (int)((e[2] >> 24) & 0xff);
-    if (slot)  *slot  = (int)((e[3] >> 24) & 0xff);
+        if ((ctl & 1u) != gEvtPcs) continue;       /* 这一格的 cycle 还没轮到（或已翻过） */
 
-    /* 消费掉这一格，并告诉控制器我们读到哪了 */
-    e[0] = 0; e[1] = 0; e[2] = 0; e[3] = 0;
-    gEvtIdx++;
-    wr64split(rt, RT_ERDP, (tnd_u64)(tnd_size)gEvtRing + (tnd_u64)(gEvtIdx * 16));
+        if (((ctl >> 10) & 0x3fu) == 33u &&        /* 33 = ER_COMMAND_COMPLETE */
+            e[0] == (tnd_u32)(trbAddr & 0xFFFFFFFFu) &&
+            e[1] == (tnd_u32)(trbAddr >> 32)) {
+            if (ccode) *ccode = (int)((e[2] >> 24) & 0xff);
+            if (slot)  *slot  = (int)((ctl >> 24) & 0xff);
+            e[0] = 0; e[1] = 0; e[2] = 0; e[3] = 0;
+            evt_advance();
+            /* ERDP 暂不推进：推进反而会让 QEMU 丢事件（实测）。
+             * 槽位够多，这一版先不动它。 */
+            (void)rt;
+            gCmdIdx++;
+            return 1;
+        }
 
-    gCmdIdx++;
-    return 1;
+        /* 不是我们的事件（固件的 ER_TRANSFER 之类）—— 消费掉，接着等 */
+        e[0] = 0; e[1] = 0; e[2] = 0; e[3] = 0;
+        evt_advance();
+    }
+
+    gCmdIdx++;      /* 失败也要推进，否则下一条命令会写进同一格 */
+    return 0;
 }
 
 /* ===================== Address Device =====================
@@ -603,6 +647,96 @@ static int usb_address_device(tnd_u32 slotid) {
     return cc == 1;
 }
 
+/* ===================== EP0 控制传输（IN 方向）=====================
+ *
+ * 一个控制传输 = **三个 TRB 连在一起**（一个 TD）：
+ *   Setup  (类型 2)  parameter = 8 字节 USB setup 包；status 的长度**必须正好 8**；
+ *                    control 的 **bit6 (IDT) 必须置位** —— QEMU 硬检查这三条：
+ *                      trb_setup 类型不对 / 没有 IDT / 长度不是 8  -> 直接 return -1
+ *   Data   (类型 3)  parameter = 数据缓冲地址；status = 长度；
+ *                    control 的 **bit16 = DIR**，必须和 setup 包的方向一致
+ *                    （QEMU: (!(control & DIR)) != (!in_xfer) -> 报错）
+ *   Status (类型 4)  方向相反（IN 传输的状态阶段是 OUT，所以 DIR=0）；
+ *                    control 的 bit5 = IOC，让这一格完成时报一个事件
+ *
+ * 敲的是**端点门铃**：写 (DBOFF + 4*slotid) = DCI。EP0 的 DCI 是 1。
+ * （命令门铃是 (DBOFF + 0) = 0；两者不是一回事。）
+ *
+ * 传输环和命令环一样是环形的：一个 TD 占 3 格，发完要往前挪 3 格。 */
+static int usb_control_in(tnd_u32 slotid, tnd_u8 dtype, tnd_u8 index, tnd_u32 len) {
+    volatile tnd_u32 *t0 = (volatile tnd_u32 *)(tnd_size)gEp0Ring + gEp0Idx * 4;
+    volatile tnd_u32 *t1 = t0 + 4;
+    volatile tnd_u32 *t2 = t0 + 8;
+    tnd_u64 rt    = gCtx.base + (tnd_u64)(*(volatile tnd_u32 *)(tnd_size)(gCtx.base + 0x18)) + 0x20;
+    tnd_u32 dboff = *(volatile tnd_u32 *)(tnd_size)(gCtx.base + 0x14);
+    tnd_u8  sp[8];
+    tnd_u64 setup = 0;
+    tnd_u64 buf   = (tnd_u64)(tnd_size)gDescBuf;
+    long i;
+    int k;
+
+    if (gEp0Idx + 3 > RING_TRBS) return 0;
+    if (len > sizeof(gDescBuf))     return 0;
+
+    for (k = 0; k < (int)sizeof(gDescBuf); k++) gDescBuf[k] = 0;
+
+    /* 8 字节 setup 包：GET_DESCRIPTOR，方向 IN，标准，发给设备 */
+    sp[0] = 0x80;                          /* bmRequestType: 设备->主机 / 标准 / 设备 */
+    sp[1] = 0x06;                          /* bRequest = GET_DESCRIPTOR */
+    sp[2] = (tnd_u8)(index & 0xFF);        /* wValue 低字节 = 描述符序号 */
+    sp[3] = (tnd_u8)(dtype & 0xFF);        /* wValue 高字节 = 描述符类型 */
+    sp[4] = 0x00; sp[5] = 0x00;            /* wIndex */
+    sp[6] = (tnd_u8)(len & 0xFF);          /* wLength 低 */
+    sp[7] = (tnd_u8)((len >> 8) & 0xFF);   /* wLength 高 */
+
+    for (k = 0; k < 8; k++) setup |= ((tnd_u64)sp[k]) << (8 * k);
+
+    /* Setup */
+    t0[0] = (tnd_u32)(setup & 0xFFFFFFFFu);
+    t0[1] = (tnd_u32)(setup >> 32);
+    t0[2] = 8u;                                     /* 长度必须正好 8 */
+    t0[3] = (2u << 10) | (1u << 6) | 1u;            /* 类型2 + IDT + cycle */
+    /* Data（IN） */
+    t1[0] = (tnd_u32)(buf & 0xFFFFFFFFu);
+    t1[1] = (tnd_u32)(buf >> 32);
+    t1[2] = len;
+    t1[3] = (3u << 10) | (1u << 16) | 1u;           /* 类型3 + DIR=IN + cycle */
+    /* Status（OUT，零长） */
+    t2[0] = 0; t2[1] = 0; t2[2] = 0;
+    t2[3] = (4u << 10) | (1u << 5) | 1u;            /* 类型4 + IOC + cycle，DIR=0 */
+
+    /* 端点门铃：slot 的这个端点的 DCI */
+    *(volatile tnd_u32 *)(tnd_size)(gCtx.base + dboff + 4u * slotid) = 1u;
+
+    /* **和 xhci_cmd 一样：扫描 + 匹配 + 消费别人的。**
+     * 只盯"下一格"是不行的 —— 固件的事件会插进来，而且事件环会绕圈。 */
+    for (i = 0; i < 4000000L; i++) {
+        volatile tnd_u32 *e = (volatile tnd_u32 *)(tnd_size)gEvtRing + gEvtIdx * 4;
+        tnd_u32 ctl = e[3];
+
+        if ((ctl & 1u) != gEvtPcs) continue;
+
+        if (((ctl >> 10) & 0x3fu) == 32u) {        /* 32 = ER_TRANSFER */
+            tnd_printf("  [usb]     event: type=%d ccode=%d slot=%d ep=%d len=%d\r\n",
+                       (int)((ctl >> 10) & 0x3f), (int)((e[2] >> 24) & 0xff),
+                       (int)((ctl >> 24) & 0xff), (int)((ctl >> 16) & 0x1f),
+                       (int)(e[2] & 0xFFFFFF));
+            e[0] = 0; e[1] = 0; e[2] = 0; e[3] = 0;
+            evt_advance();
+            (void)rt;
+            gEp0Idx += 3;
+            return 1;
+        }
+
+        /* 不是传输事件（固件的、或别的端点的）—— 消费掉继续等 */
+        e[0] = 0; e[1] = 0; e[2] = 0; e[3] = 0;
+        evt_advance();
+    }
+    (void)rt;
+    gEp0Idx += 3;      /* 失败也推进，别把下一个 TD 写进同一格 */
+    return 0;
+}
+
 int tnx_main(void) {
     int rc;
     tnd_puts("\r\n  ================================================\r\n");
@@ -635,11 +769,27 @@ int tnx_main(void) {
 
         tnd_printf("  [usb]   slot kept for Address Device = %d\r\n", gSlot);
 
-        if (gSlot) {
-            if (usb_address_device(gSlot))
-                tnd_puts("  [usb]   Address Device -> OK (slot is now ADDRESSED)\r\n");
-            else
-                tnd_puts("  [usb]   Address Device -> ** FAILED or no event **\r\n");
+        if (gSlot && usb_address_device(gSlot)) {
+            int k;
+            tnd_puts("  [usb] \r\n  [usb] GET_DESCRIPTOR (device, 18 bytes)...\r\n");
+            if (usb_control_in(gSlot, 0x01, 0, 18)) {
+                tnd_printf("  [usb]   device descriptor: bLength=%d bDescriptorType=%d\r\n",
+                           (int)gDescBuf[0], (int)gDescBuf[1]);
+                tnd_printf("  [usb]   bcdUSB=%x  bDeviceClass=%d  bMaxPacketSize0=%d\r\n",
+                           (unsigned)(gDescBuf[2] | (gDescBuf[3] << 8)),
+                           (int)gDescBuf[4], (int)gDescBuf[7]);
+                tnd_printf("  [usb]   idVendor=%x idProduct=%x  (raw:",
+                           (unsigned)(gDescBuf[8] | (gDescBuf[9] << 8)),
+                           (unsigned)(gDescBuf[10] | (gDescBuf[11] << 8)));
+                for (k = 0; k < 18; k++) tnd_printf(" %x", (unsigned)gDescBuf[k]);
+                tnd_puts(")\r\n");
+                tnd_puts("  [usb] \r\n");
+                tnd_puts("  [usb] ** DEVICE DESCRIPTOR READ OVER EP0 ** \r\n");
+            } else {
+                tnd_puts("  [usb]   GET_DESCRIPTOR -> ** FAILED or no event **\r\n");
+            }
+        } else if (gSlot) {
+            tnd_puts("  [usb]   Address Device -> ** FAILED or no event **\r\n");
         }
     }
     return rc;
