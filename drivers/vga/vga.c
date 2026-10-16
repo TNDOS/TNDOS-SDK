@@ -35,10 +35,47 @@ static int probe(const TND_DEVICE *dev) {
 static tnd_u16 dispi_rd(tnd_u64 bar2, tnd_u32 off) {
     return *(volatile tnd_u16 *)(tnd_size)(bar2 + off);
 }
-/* 写寄存器这一步先留着不调用 —— 设模式要等控制台归我们（见下面）。
- * 但**不能删**：它是下一步的全部内容。标 unused 免得 warning 把构建挡掉。 */
-static void __attribute__((unused)) dispi_wr(tnd_u64 bar2, tnd_u32 off, tnd_u16 v) {
+static void dispi_wr(tnd_u64 bar2, tnd_u32 off, tnd_u16 v) {
     *(volatile tnd_u16 *)(tnd_size)(bar2 + off) = v;
+}
+
+/* ---------------------------------------------------------------- 设模式
+ *
+ * **顺序不能反。** XRES / YRES / BPP 三个先就位，**最后**写 ENABLE ——
+ * 写下去的那一刻模式才生效。反过来的话会有一瞬间是「新的分辨率 + 旧的
+ * 使能位」，控制器自己的状态就不一致了。
+ *
+ * ENABLE 的两个位：
+ *   VBE_DISPI_ENABLED(0x01)  开
+ *   VBE_DISPI_LFB(0x40)      用**线性帧缓冲**（而不是银行切换）
+ * 不设 LFB 就得自己算银行号，那是给 16 位 DOS 时代用完的腔调。 */
+static void vga_set_mode(tnd_u64 bar2, tnd_u16 x, tnd_u16 y, tnd_u16 bpp) {
+    dispi_wr(bar2, DISPI_ENABLE, VBE_DISPI_DISABLED);
+    dispi_wr(bar2, DISPI_XRES,   x);
+    dispi_wr(bar2, DISPI_YRES,   y);
+    dispi_wr(bar2, DISPI_BPP,    bpp);
+    dispi_wr(bar2, DISPI_ENABLE, VBE_DISPI_ENABLED | VBE_DISPI_LFB);
+}
+
+/* -------------------------------------------------- 自己往帧缓冲里画
+ *
+ * 8 条竖彩条。**在不经过固件、不经过控制台的情况下写出的第一批像素** ——
+ * 画面本身就是证据。
+ *
+ * 32bpp 的像素布局是 XRGB（小端）：低字节 B、然后 G、R、最高字节不用。
+ * 所以 0x00RRGGBB 写进 u32 就是对的。 */
+static void paint_bars(tnd_u64 fb, tnd_u32 w, tnd_u32 h) {
+    static const tnd_u32 col[8] = {
+        0x00FFFFFFu, 0x00FFFF00u, 0x0000FFFFu, 0x0000FF00u,
+        0x00FF00FFu, 0x00FF0000u, 0x000000FFu, 0x00202020u
+    };
+    volatile tnd_u32 *p = (volatile tnd_u32 *)(tnd_size)fb;
+    tnd_u32 x, y;
+
+    if (!fb || !w || !h) return;
+    for (y = 0; y < h; y++)
+        for (x = 0; x < w; x++)
+            p[(tnd_size)y * w + x] = col[(x * 8u) / w];
 }
 
 typedef struct {
@@ -104,8 +141,35 @@ static void *attach(const TND_DEVICE *dev) {
     else
         tnd_printf("  [vga] Dispi id %x is not a Bochs VBE id\n", (unsigned)gCtx.dispiId);
 
-    tnd_puts("  [vga] setting a mode has to wait until the console is ours:\n");
-    tnd_puts("        the GOP console draws through the same framebuffer.\n");
+    /* ----------------------------------------------------------------
+     * **设模式。**
+     *
+     * 上一版到这里就停了，理由是「控制台还在用固件的 GOP 画屏，改了模式
+     * 这块屏幕就花了」。这个理由是对的 —— 但现在有个新前提：
+     * **绑定时内核已经把这个设备从固件的驱动手里摘掉了**（tnd_pci_own），
+     * 而且内核的帧缓冲控制台只在启动时读一次 FrameBufferBase，
+     * 之后直接往内存里写像素。所以摘掉 GOP 驱动不会让控制台崩。
+     *
+     * 花掉是必然的：控制台还按 1280x800 的参数画，而硬件已经是新分辨率。
+     * **这正是「显示控制台还没归我们」这件事的可见后果** ——
+     * 把控制台参数也接过来是下一步（C2）。
+     *
+     * 所以：先在屏幕上把话说清楚，再动手。 */
+    tnd_puts("  [vga] ------------------------------------------------\n");
+    tnd_puts("  [vga] setting 1024x768x32 and painting color bars\n");
+    tnd_puts("  [vga] the console above will be garbled -- expected\n");
+    tnd_puts("  [vga] ------------------------------------------------\n");
+
+    vga_set_mode(gCtx.bar2, 1024, 768, 32);
+
+    /* 读回来确认硬件真的换了 —— 这几个数字之后没法打在屏幕上（屏已经花了），
+     * 但它们决定了**截图的分辨率**，那才是证据。 */
+    gCtx.xres = dispi_rd(gCtx.bar2, DISPI_XRES);
+    gCtx.yres = dispi_rd(gCtx.bar2, DISPI_YRES);
+    gCtx.bpp  = dispi_rd(gCtx.bar2, DISPI_BPP);
+    gCtx.enable = dispi_rd(gCtx.bar2, DISPI_ENABLE);
+
+    paint_bars(gCtx.bar0, (tnd_u32)gCtx.xres, (tnd_u32)gCtx.yres);
     return &gCtx;
 }
 
