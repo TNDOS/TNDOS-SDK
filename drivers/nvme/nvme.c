@@ -60,6 +60,8 @@ static int  nvme_enable(void);
 static int  nvme_admin(tnd_u8 opcode, tnd_u32 nsid, tnd_u32 cdw10, tnd_u32 cdw11,
                        tnd_u64 prp1, tnd_u32 *result);
 static tnd_u32 db_stride(void);
+static int  nvme_create_io_queues(void);
+static int  nvme_read(tnd_u32 nsid, tnd_u64 slba, tnd_u32 nlb, tnd_u64 buf);
 
 typedef struct {
     tnd_u64 base;
@@ -85,7 +87,21 @@ static volatile tnd_u8 gIdBuf[4096]        __attribute__((aligned(4096)));
 
 static tnd_u32 gSqTail, gCqHead, gCqPhase, gCid;
 
+/* I/O 队列：一对，编号 **1**（0 号是管理队列）。 */
+#define IO_DEPTH 4
+static volatile tnd_u8 gIosq[IO_DEPTH * 64] __attribute__((aligned(4096)));
+static volatile tnd_u8 gIocq[IO_DEPTH * 16] __attribute__((aligned(4096)));
+static volatile tnd_u8 gBlk[4096]           __attribute__((aligned(4096)));
+static tnd_u32 gIoSqTail, gIoCqHead, gIoCqPhase;
+
 static tnd_u32 db_stride(void) { return 4u << ((gCtx.cap >> 32) & 0xF); }
+
+/* 门铃布局：**每个队列两个**，提交队列的 tail 在前、完成队列的 head 在后。
+ *   SQn tail = 0x1000 + 2n * 步长
+ *   CQn head = 0x1000 + (2n+1) * 步长
+ * 所以 0 号队列就是 0x1000 / 0x1000+步长（管理队列用的就是这两个）。 */
+static tnd_u32 sq_db(tnd_u32 qid) { return 0x1000 + (qid * 2u) * db_stride(); }
+static tnd_u32 cq_db(tnd_u32 qid) { return 0x1000 + (qid * 2u + 1u) * db_stride(); }
 
 /* ####################################################################
  * 这个变量的读写在两处做，是**实验留下来的**，别当成普通代码删掉。
@@ -257,7 +273,28 @@ static void *attach(const TND_DEVICE *dev) {
                 tnd_printf("  [nvme]   capacity       : %u MB\r\n",
                            (unsigned)((nsze * (1u << lbads)) >> 20));
             tnd_puts("  [nvme] ** IDENTIFY NAMESPACE OK **\r\n");
-            tnd_puts("  [nvme] \r\n  [nvme] ** NVMe CONTROLLER IS OURS **\r\n");
+
+            /* LBA 格式诊断：上一轮读出 LBADS=0（说 LBA 只有 1 字节），
+             * 和「64MB / 32768 个 LBA」对不上。先看原始字节再下结论。 */
+            tnd_printf("  [nvme]   nlbaf=%d flbas=%d  lbaf[0] raw: %x %x %x %x\r\n",
+                       (int)gIdBuf[0x19], (int)gIdBuf[0x1A],
+                       (unsigned)gIdBuf[0x80], (unsigned)gIdBuf[0x81],
+                       (unsigned)gIdBuf[0x82], (unsigned)gIdBuf[0x83]);
+
+            /* ------------------------------------------------- I/O 队列 + 读 */
+            tnd_puts("  [nvme] \r\n  [nvme] creating I/O queue pair #1...\r\n");
+            if (nvme_create_io_queues()) {
+                tnd_puts("  [nvme] ** I/O QUEUE PAIR 1 READY **\r\n");
+                tnd_puts("  [nvme] reading LBA 0...\r\n");
+                for (k = 0; k < 4096; k++) gBlk[k] = 0;
+                if (nvme_read(1, 0, 1, (tnd_u64)(tnd_size)gBlk)) {
+                    tnd_puts("  [nvme]   LBA 0 first 16 bytes:");
+                    for (k = 0; k < 16; k++) tnd_printf(" %x", (unsigned)gBlk[k]);
+                    tnd_puts("\r\n");
+                    tnd_puts("        (host wrote 00 01 02 ... ff at image offset 0)\r\n");
+                    tnd_puts("  [nvme] \r\n  [nvme] ** NVME READ WORKS **\r\n");
+                }
+            }
         } else {
             tnd_puts("  [nvme]   IDENTIFY namespace FAILED\r\n");
         }
@@ -361,6 +398,89 @@ static int nvme_admin(tnd_u8 opcode, tnd_u32 nsid, tnd_u32 cdw10, tnd_u32 cdw11,
         }
     }
     tnd_puts("  [nvme]   ** no completion -- controller did not answer **\n");
+    return 0;
+}
+
+/* ===================== I/O 队列 + 读写 =====================
+ *
+ * 管理命令只能管控制器；**真正搬数据要用 I/O 队列**，而且是**自己建的**。
+ *
+ * 两条管理命令，**完成队列必须先建** —— 提交队列要指向它：
+ *
+ *   建完成队列（opcode 0x05）
+ *     cdw10 = QID(15:0) | (QSIZE-1)(31:16)
+ *     cdw11 = PC(bit0，物理连续) | IEN(bit1，中断使能，我们不用) | IV(31:16)
+ *     PRP1  = 队列基址（4KB 对齐）
+ *
+ *   建提交队列（opcode 0x01）
+ *     cdw10 = QID(15:0) | (QSIZE-1)(31:16)
+ *     cdw11 = PC(bit0) | QPRIO(2:1) | **CQID(31:16)**
+ *     PRP1  = 队列基址
+ *
+ * **PC 位必须置**：我们给的是一个连续的物理地址块，没有 PRP 列表。
+ * （没有分页，物理地址就是虚拟地址，这一点让我们省掉一整层。） */
+static int nvme_create_io_queues(void) {
+    tnd_u32 k;
+    tnd_u32 qsz = (IO_DEPTH - 1u) << 16;
+
+    for (k = 0; k < (tnd_u32)sizeof(gIosq); k++) gIosq[k] = 0;
+    for (k = 0; k < (tnd_u32)sizeof(gIocq); k++) gIocq[k] = 0;
+    gIoSqTail = 0; gIoCqHead = 0; gIoCqPhase = 1;
+
+    if (!nvme_admin(0x05, 0, 1u | qsz, 1u /* PC */,
+                    (tnd_u64)(tnd_size)gIocq, 0)) {
+        tnd_puts("  [nvme]   create I/O CQ FAILED\r\n");
+        return 0;
+    }
+    if (!nvme_admin(0x01, 0, 1u | qsz, 1u | (1u << 16) /* PC | CQID=1 */,
+                    (tnd_u64)(tnd_size)gIosq, 0)) {
+        tnd_puts("  [nvme]   create I/O SQ FAILED\r\n");
+        return 0;
+    }
+    return 1;
+}
+
+/* 从 namespace 读 nlb 个块到 buf。
+ *
+ * 读命令（**I/O opcode 0x02**）：
+ *   NSID  = sq[1]
+ *   PRP1  = 数据缓冲
+ *   cdw10 = SLBA 低 32 位       cdw11 = SLBA 高 32 位
+ *   cdw12 = **NLB（0 基）**，也就是「块数 - 1」
+ *
+ * 完成队列的相位位和 CQ0 是同一套规矩，只是下标独立。 */
+static int nvme_read(tnd_u32 nsid, tnd_u64 slba, tnd_u32 nlb, tnd_u64 buf) {
+    volatile tnd_u32 *sq = (volatile tnd_u32 *)(tnd_size)gIosq + (tnd_size)gIoSqTail * 16;
+    tnd_u32 cid = ++gCid;
+    long i;
+
+    sq[0]  = 0x02u | (cid << 16);
+    sq[1]  = nsid;
+    sq[2]  = 0; sq[3]  = 0; sq[4]  = 0; sq[5]  = 0;
+    sq[6]  = (tnd_u32)(buf & 0xFFFFFFFFu);
+    sq[7]  = (tnd_u32)(buf >> 32);
+    sq[8]  = 0; sq[9]  = 0;
+    sq[10] = (tnd_u32)(slba & 0xFFFFFFFFu);
+    sq[11] = (tnd_u32)(slba >> 32);
+    sq[12] = (nlb > 0) ? (nlb - 1u) : 0u;
+    sq[13] = 0; sq[14] = 0; sq[15] = 0;
+
+    gIoSqTail = (gIoSqTail + 1u) % IO_DEPTH;
+    wr32(gCtx.base, sq_db(1), gIoSqTail);
+
+    for (i = 0; i < 20000000L; i++) {
+        volatile tnd_u32 *cq = (volatile tnd_u32 *)(tnd_size)gIocq + (tnd_size)gIoCqHead * 4;
+        tnd_u32 dw3 = cq[3];
+        if (((dw3 >> 16) & 1u) == gIoCqPhase) {
+            tnd_u32 st = (dw3 >> 17) & 0x7Fu;
+            gIoCqHead++;
+            if (gIoCqHead >= IO_DEPTH) { gIoCqHead = 0; gIoCqPhase ^= 1u; }
+            wr32(gCtx.base, cq_db(1), gIoCqHead);
+            if (st) { tnd_printf("  [nvme]   read status %d\n", (int)st); return 0; }
+            return 1;
+        }
+    }
+    tnd_puts("  [nvme]   ** read: no completion **\n");
     return 0;
 }
 
