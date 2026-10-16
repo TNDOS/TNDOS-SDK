@@ -150,6 +150,9 @@ static volatile tnd_u8  gEvtRing[RING_TRBS * 16]  __attribute__((aligned(4096)))
 /* EP0 的传输环。Address Device 要把它填进 EP0 上下文；
  * 之后所有控制传输（GET_DESCRIPTOR 之类）都走在它上面。 */
 static volatile tnd_u8  gEp0Ring[RING_TRBS * 16]  __attribute__((aligned(64)));
+/* 中断 IN 端点（0x81 / DCI 3）自己的传输环和接收缓冲。 */
+static volatile tnd_u8  gEp1Ring[RING_TRBS * 16]  __attribute__((aligned(64)));
+static volatile tnd_u8  gEp1Buf[64]               __attribute__((aligned(64)));
 
 /* 每次写前后都看一眼 USBSTS —— 规范说 CNR=1（控制器没准备好）或者
  * HCH=0（不在 halted）的时候，这些寄存器的写会被**忽略**。
@@ -585,6 +588,108 @@ static int xhci_cmd(tnd_u32 type, tnd_u64 param, tnd_u32 slotid, int *ccode, int
     return 0;
 }
 
+/* ===================== Configure Endpoint =====================
+ *
+ * 把中断 IN 端点挂进设备上下文（Address Device 只挂了 EP0）。
+ *
+ * **DCI（Device Context Index）的算法**：EP0 = 1，然后 EPn OUT = 2n，EPn IN = 2n+1。
+ * 所以 0x81（EP1 IN）= **3**。
+ *
+ * **输入上下文里 EP 项的位置**：ictx + 32 + 32*dci 字节。
+ *   （QEMU xhci_configure_slot: xhci_dma_read_u32s(xhci, ictx+32+(32*i), ...)）
+ *   **不是 ictx + 32*dci。** 32 是前面那格输入控制上下文。
+ *   核对：EP0 的 dci=1 -> 32+32 = 64 = 我 Address Device 里用的 ic+16 个 dword ✓
+ *
+ * **QEMU 对输入控制上下文的硬检查**（不满足直接 CC_TRB_ERROR）：
+ *   drop(ctx[0]) 的 bit0/bit1 必须为 0
+ *   add (ctx[1]) 的 bit0 **必须置** —— 也就是**每次都要带上 Slot**
+ *
+ * EP 上下文字段（QEMU xhci_init_epctx 逐条读出来的）：
+ *   dword0 bits 23:16 = Interval
+ *   dword1 bits 31:16 = 最大包长，bits 5:3 = EP 类型（**7 = Interrupt IN**），
+ *          bits 2:1 = CErr（错误重试次数）
+ *   dword2 低 4 位被掩掉，**bit0 = DCS，必须为 1**
+ *   dword4 = Average TRB Length */
+static int usb_configure_endpoint(tnd_u32 slotid, tnd_u32 dci, tnd_u32 maxpkt) {
+    tnd_u32 *ic = (tnd_u32 *)(tnd_size)gInCtx;
+    tnd_u32 *sc, *ec;
+    tnd_size i;
+    int cc, sl;
+
+    for (i = 0; i < sizeof(gInCtx);   i++) gInCtx[i]   = 0;
+    for (i = 0; i < sizeof(gEp1Ring); i++) gEp1Ring[i] = 0;
+
+    ic[0] = 0;                                  /* drop：bit0/bit1 必须为 0 */
+    ic[1] = 0x1u | (1u << dci);                 /* add：**Slot 必须带** + 这个端点 */
+
+    sc = ic + 8;                                /* slot context @ ictx+32 */
+    sc[0] = (dci & 0x1Fu) << 27;                /* Context Entries = 最高 DCI */
+    sc[1] = 0;
+    sc[2] = 0;
+    sc[3] = 0;
+
+    ec = ic + 8 + 8 * dci;                      /* EP context @ ictx + 32 + 32*dci */
+    ec[0] = (6u << 16);                         /* Interval：高速 2^(bInterval-1) = 8ms */
+    ec[1] = (maxpkt << 16) | (7u << 3) | (3u << 1);   /* 包长 / Interrupt IN / CErr=3 */
+    ec[2] = (tnd_u32)((tnd_u64)(tnd_size)gEp1Ring & 0xFFFFFFFFu) | 1u;   /* 环 + DCS=1 */
+    ec[3] = (tnd_u32)((tnd_u64)(tnd_size)gEp1Ring >> 32);
+    ec[4] = 8;                                  /* Average TRB Length */
+
+    cc = -1; sl = -1;
+    if (!xhci_cmd(12, (tnd_u64)(tnd_size)gInCtx, slotid, &cc, &sl)) {
+        tnd_puts("  [usb]   Configure Endpoint -> ** no completion event **\r\n");
+        return 0;
+    }
+    tnd_printf("  [usb]   Configure Endpoint dci=%d -> ccode=%d (want 1)\r\n",
+               (int)dci, cc);
+    return cc == 1;
+}
+
+/* ================ 中断 IN 端点上挂一次传输，等一份报告 ================
+ *
+ * 报告格式（Boot 键盘，8 字节）：
+ *   [0] = 修饰键位图（Ctrl/Shift/Alt/GUI 各两位）
+ *   [1] = 保留
+ *   [2..7] = **同时按下的普通键的 HID 用法码**，没按的是 0
+ *
+ * 只挂**一次**传输等结果 —— 报告没来之前控制器会一直 NAK，传输就停在环上，
+ * 所以不需要反复重挂。 */
+static int usb_ep1_read(tnd_u32 slotid, tnd_u32 dci) {
+    volatile tnd_u32 *t = (volatile tnd_u32 *)(tnd_size)gEp1Ring;
+    tnd_u64 buf   = (tnd_u64)(tnd_size)gEp1Buf;
+    tnd_u32 dboff = *(volatile tnd_u32 *)(tnd_size)(gCtx.base + 0x14);
+    long i;
+    int k;
+
+    for (k = 0; k < 8; k++) gEp1Buf[k] = 0;
+
+    /* 类型 1 = Normal，IOC 置位（完成时给事件），cycle = 1 */
+    t[0] = (tnd_u32)(buf & 0xFFFFFFFFu);
+    t[1] = (tnd_u32)(buf >> 32);
+    t[2] = 8;                                   /* 要 8 字节 */
+    t[3] = (1u << 10) | (1u << 5) | 1u;
+
+    *(volatile tnd_u32 *)(tnd_size)(gCtx.base + dboff + 4u * slotid) = dci;
+
+    for (i = 0; i < 40000000L; i++) {
+        volatile tnd_u32 *e = (volatile tnd_u32 *)(tnd_size)gEvtRing + gEvtIdx * 4;
+        tnd_u32 ctl = e[3];
+        if ((ctl & 1u) != gEvtPcs) continue;
+
+        if (((ctl >> 10) & 0x3fu) == 32u) {     /* 32 = ER_TRANSFER */
+            int cc = (int)((e[2] >> 24) & 0xff);
+            tnd_printf("  [usb]     report event: ccode=%d ep=%d left=%d\r\n",
+                       cc, (int)((ctl >> 16) & 0x1f), (int)(e[2] & 0xFFFFFF));
+            e[0] = 0; e[1] = 0; e[2] = 0; e[3] = 0;
+            evt_advance();
+            return cc == 1;
+        }
+        e[0] = 0; e[1] = 0; e[2] = 0; e[3] = 0;
+        evt_advance();
+    }
+    return 0;
+}
+
 /* ===================== 控制传输：无数据阶段 =====================
  *
  * SET_CONFIGURATION 这种 wLength == 0 的控制传输**没有 Data 阶段** ——
@@ -874,10 +979,41 @@ int tnx_main(void) {
                             /* --- SET_CONFIGURATION(1) ---------------------------------
                              * wLength=0 —— 走**无数据阶段**的那条路。 */
                             tnd_puts("  [usb] SET_CONFIGURATION(1)...\r\n");
-                            if (usb_control_nodata(gSlot, 0x00, 0x09, 1, 0))
+                            if (usb_control_nodata(gSlot, 0x00, 0x09, 1, 0)) {
                                 tnd_puts("  [usb] ** DEVICE CONFIGURED ** \r\n");
-                            else
+
+                                /* --- 挂中断 IN 端点（0x81 -> DCI 3）----------- */
+                                tnd_puts("  [usb] \r\n  [usb] Configure Endpoint (0x81, DCI 3)...\r\n");
+                                if (usb_configure_endpoint(gSlot, 3, 8)) {
+                                    int tries;
+                                    tnd_puts("  [usb] ** INTERRUPT IN ENDPOINT RUNNING ** \r\n");
+                                    tnd_puts("  [usb] \r\n  [usb] waiting for a HID report"
+                                             " (press a key now)...\r\n");
+                                    /* 报告没来之前控制器一直 NAK，传输停在环上，
+                                     * 所以挂一次、多等一会儿就够了。 */
+                                    for (tries = 0; tries < 4; tries++) {
+                                        tnd_printf("  [usb]   wait %d/4...\r\n", tries + 1);
+                                        if (usb_ep1_read(gSlot, 3)) break;
+                                    }
+                                    if (tries < 4) {
+                                        int b;
+                                        tnd_puts("  [usb]   HID report:");
+                                        for (b = 0; b < 8; b++)
+                                            tnd_printf(" %x", (unsigned)gEp1Buf[b]);
+                                        tnd_puts("\r\n");
+                                        tnd_printf("  [usb]   modifier=%x  keycode=%x\r\n",
+                                                   (unsigned)gEp1Buf[0], (unsigned)gEp1Buf[2]);
+                                        tnd_puts("  [usb] \r\n  [usb] ** USB HID KEYBOARD"
+                                                 " READ OVER OUR OWN DRIVER ** \r\n");
+                                    } else {
+                                        tnd_puts("  [usb]   no HID report arrived\r\n");
+                                    }
+                                } else {
+                                    tnd_puts("  [usb]   Configure Endpoint -> ** FAILED ** \r\n");
+                                }
+                            } else {
                                 tnd_puts("  [usb]   SET_CONFIGURATION -> ** FAILED ** \r\n");
+                            }
                         } else {
                             tnd_puts("  [usb]   config (full) -> ** no event ** \r\n");
                         }
