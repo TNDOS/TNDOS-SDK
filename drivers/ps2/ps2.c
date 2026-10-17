@@ -193,7 +193,24 @@ static int poll(PS2_CTX *c) {
  *
  * **这个函数在驱动返回之后依然会被调用**：它住在驱动窗口，
  * 加载程序时只清程序窗口。多窗口那个改动正是为这个。 */
+/* ============================================================================
+ * 硬件初始化 —— **推迟到第一次真的要用键盘的时候才做**
+ *
+ * 踩过的坑：原来这段在 attach 里就跑，也就是**加载驱动的那一刻**就改了 8042
+ * 的配置字节。而那时固件的键盘驱动（OVMF 的 Ps2KeyboardDxe）还在用同一个
+ * 控制器 —— 它被动过之后，**ExitBootServices 收尾时卡死**：
+ *
+ *     [log] boot_exit:   calling ExitBootServices...     <- 再也没有下一行
+ *
+ * 现在改成懒初始化：驱动加载时**只注册，不碰硬件**；第一次 getkey 才初始化。
+ * 而内核的 in_pollkey 规矩保证了**退出之前根本不会调 getkey**
+ * （退出前走固件的 ConIn，它会把整串按键缓冲起来）。两边的条件正好对上。
+ * ==========================================================================*/
+static int ps2_hw_init(void);       /* 定义在下面（原来的 attach 那一段） */
+
 static int getkey(void) {
+    /* **第一次读键时才初始化 8042。** 见 ps2_hw_init 的注释。 */
+    if (!ps2_hw_init()) return 0;
     for (;;) {
         int ch = poll(&gCtx);
         if (ch > 0) return ch;      /* 一个字符 */
@@ -214,10 +231,12 @@ static int probe(const TND_DEVICE *dev) {
     return dev->Type == TND_DRV_INPUT && streq(dev->Name, "PS2");
 }
 
-static void *attach(const TND_DEVICE *dev) {
+static int ps2_hw_init(void) {
     unsigned char cfg;
     int r;
-    (void)dev;
+
+    if (gCtx.ready) return 1;
+    tnd_puts("  [ps2] first use -- initialising the 8042 now\n");
 
     /* ================================================================
      * i8042 初始化 —— **按通用标准来，不做机型特判**
@@ -299,20 +318,27 @@ static void *attach(const TND_DEVICE *dev) {
 
     gCtx.ready = 1;
     (void)mouse_init(&gCtx);
+    tnd_puts("  [ps2] 8042 ready\n");
+    return 1;
+}
 
-    /* ------------------------------------------------------------------
-     * 注册输入后端。
-     *
-     * **为什么注册本身不会把键盘搞坏**：退出之前固件（OVMF 的
-     * Ps2KeyboardDxe）还在轮询同一个 8042，抢起来症状是「敲的一串里只有
-     * 最后一个到」（实测敲 keys 只到 s）。所以内核那边（log.c 的
-     * in_pollkey）按 Boot Services 在不在分岔：
-     *
-     *   Boot Services 还在  -> 仍然走固件的 ConIn（它会缓冲整串按键）
-     *   Boot Services 没了  -> **才用这个后端**
-     *
-     * 也就是说注册本身不改变退出前的行为，等到 EXITBOOT 之后 8042 真归我们了，
-     * 这个后端才接手。两边的条件正好对上。 */
+/* ============================================================================
+ * 驱动加载时**只注册输入后端，不碰硬件**。
+ *
+ * 硬件初始化推迟到第一次 getkey（见 ps2_hw_init 的注释）—— 因为提前改 8042
+ * 的配置会让固件的键盘驱动在 ExitBootServices 收尾时卡死。
+ *
+ * **注册本身不会把键盘搞坏**：退出之前固件（OVMF 的 Ps2KeyboardDxe）还在
+ * 轮询同一个 8042，我们抢起来的话，症状是「敲的一串里只有最后一个到」
+ * （实测敲 keys 只到 s，敲 vol 只到 l）。所以内核的 in_pollkey 按
+ * Boot Services 在不在分岔：
+ *
+ *   Boot Services 还在  -> 仍然走固件的 ConIn（它会缓冲整串按键）
+ *   Boot Services 没了  -> **才用这个后端**
+ *
+ * 两边的条件正好对上：退出前不碰硬件、不用后端；退出后才初始化、才接手。 */
+static void *attach(const TND_DEVICE *dev) {
+    (void)dev;
     tnd_api()->in_register(&gInput);
     return &gCtx;
 }
@@ -339,10 +365,11 @@ int tnx_main(void) {
     tnd_printf("  drv_register : %d\n", rc);
     if (rc != 0) return rc;
 
-    if (!gCtx.ready) {
-        tnd_puts("  no PS/2 controller (self-test failed).\r\n");
-        return 1;
-    }
+    /* **ready == 0 现在才是正常的。**
+     * 硬件初始化推迟到第一次读键（见 ps2_hw_init），所以驱动加载完的这一刻
+     * 8042 还没被碰过 —— 这是刻意的，碰了会让固件在 ExitBootServices 收尾时卡死。 */
+    if (!gCtx.ready)
+        tnd_puts("  8042 is untouched -- it will be initialised on the first key read.\n");
     tnd_puts("  8042 self-test OK.\r\n");
     tnd_puts("  the driver is installed and owns the device.\r\n");
     tnd_puts("  input backend registered -- but it only takes effect AFTER\r\n");

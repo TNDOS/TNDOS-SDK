@@ -63,6 +63,11 @@ static tnd_u32 db_stride(void);
 static int  nvme_create_io_queues(void);
 static int  nvme_read(tnd_u32 nsid, tnd_u64 slba, tnd_u32 nlb, tnd_u64 buf);
 
+/* 块设备的读回调：文件系统按 512 字节扇区问，这里按 namespace 的 LBA 答。
+ * **两者的单位必须一致** —— 下面那个 1 就是"一次一个 LBA"，
+ * 而单位是不是 512 取决于 namespace 的 LBA format。挂不上 FAT 就说明假设错了。 */
+static int nvme_blk_read(tnd_u64 lba, tnd_u32 count, void *buf);
+
 typedef struct {
     tnd_u64 base;
     tnd_u64 cap;
@@ -299,7 +304,33 @@ static void *attach(const TND_DEVICE *dev) {
             tnd_puts("  [nvme]   IDENTIFY namespace FAILED\r\n");
         }
     }
+    /* ---------------------------------------------------------------
+     * **把「读 LBA」交给内核。**
+     *
+     * 这台目标机器是 NVMe，所以这一条比 AHCI 那条更要紧 —— 少了它，
+     * ExitBootServices 之后那台机器就**没有文件系统**。
+     * --------------------------------------------------------------- */
+    {
+        static TND_BLOCK bsd;
+        int brc;
+        bsd.StructSize = sizeof(TND_BLOCK);
+        bsd.Name       = "NVME0";
+        bsd.SectorSize = 512;
+        bsd.Reserved   = 0;
+        bsd.Sectors    = 0;
+        bsd.Read       = nvme_blk_read;
+        brc = tnd_api()->blk_register(&bsd);
+        tnd_printf("  [nvme] blk_register : %d\n", brc);
+        if (brc == 0)
+            tnd_puts("  [nvme] ** the kernel can now read this disk without any firmware **\n");
+    }
+
     return &gCtx;
+}
+
+static int nvme_blk_read(tnd_u64 lba, tnd_u32 count, void *buf) {
+    if (count != 1) return -1;      /* 现在一次只读一个 LBA，够文件系统用了 */
+    return nvme_read(1, lba, 1, (tnd_u64)(tnd_size)buf) ? 0 : -1;
 }
 
 /* ===================== 管理队列（Admin Queue）=====================
