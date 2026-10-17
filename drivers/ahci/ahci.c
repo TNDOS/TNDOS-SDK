@@ -83,6 +83,9 @@ static void put32(volatile tnd_u8 *p, tnd_u32 v) {
 }
 
 /* 从端口 p 读 count 个扇区到 buf。返回 0 成功。 */
+/* 前置声明：port_read 定义在下面，而 ahci_read 要用它。 */
+static int port_read(int port, tnd_u64 lba, tnd_u16 count, void *buf);
+
 /* 块设备的读回调。**只读，不写** —— 写盘是下一步的事。 */
 static int ahci_read(tnd_u64 lba, tnd_u32 count, void *buf) {
     if (count > 128) return -1;        /* 一次最多 64 KB，够文件系统用了 */
