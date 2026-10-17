@@ -97,7 +97,7 @@ static void mouse_byte(PS2_CTX *c, unsigned char b) {
         if (flags & 0x20) dy -= 256;
         c->mx = dx; c->my = dy; c->mbtn = flags & 0x07;
         c->mpkts++;
-        tnd_printf("  [ps2] mouse pkt %d: dx=%d dy=%d buttons=%d\n",
+        tnd_printf("  [ps2] mouse pkt %d: dx=%d dy=%d buttons=%d\r\n",
                    c->mpkts, dx, dy, c->mbtn);
     }
     c->mcycle = 0;
@@ -125,13 +125,13 @@ static int mouse_init(PS2_CTX *c) {
     cmd(0x60); data(cfg);
 
     cmd(0xD4); data(0xF4);                      /* 0xD4=发给鼠标, 0xF4=开始上报 */
-    if (!wait_read()) { tnd_puts("  [ps2] mouse: no ACK for 0xF4\n"); return 0; }
+    if (!wait_read()) { tnd_puts("  [ps2] mouse: no ACK for 0xF4\r\n"); return 0; }
     r = inb(PS2_DATA);
     if (r != 0xFA) {
-        tnd_printf("  [ps2] mouse: 0xF4 answered 0x%x (expected 0xFA)\n", r);
+        tnd_printf("  [ps2] mouse: 0xF4 answered 0x%x (expected 0xFA)\r\n", r);
         return 0;
     }
-    tnd_puts("  [ps2] mouse: aux port enabled, data reporting on\n");
+    tnd_puts("  [ps2] mouse: aux port enabled, data reporting on\r\n");
     c->mready = 1;
     return 1;
 }
@@ -236,7 +236,7 @@ static int ps2_hw_init(void) {
     int r;
 
     if (gCtx.ready) return 1;
-    tnd_puts("  [ps2] first use -- initialising the 8042 now\n");
+    tnd_puts("  [ps2] first use -- initialising the 8042 now\r\n");
 
     /* ================================================================
      * i8042 初始化 —— **按通用标准来，不做机型特判**
@@ -282,14 +282,14 @@ static int ps2_hw_init(void) {
     if (!wait_read()) return 0;
     r = inb(PS2_DATA);
     if (r != 0x55) {
-        tnd_printf("  [ps2] controller self-test returned 0x%x (expected 0x55)\n", r);
+        tnd_printf("  [ps2] controller self-test returned 0x%x (expected 0x55)\r\n", r);
         return 0;
     }
 
     cmd(0x20);                             /* 4  读配置字节 */
     if (!wait_read()) return 0;
     cfg = inb(PS2_DATA);
-    tnd_printf("  [ps2] config byte before: 0x%x\n", (unsigned)cfg);
+    tnd_printf("  [ps2] config byte before: 0x%x\r\n", (unsigned)cfg);
 
     /* 5  按标准改：关中断、开翻译、两个时钟都使能、保留 bit2、bit3/bit7 清零 */
     cfg &= (unsigned char)~(0x01 | 0x02 | 0x10 | 0x20 | 0x08 | 0x80);
@@ -304,7 +304,7 @@ static int ps2_hw_init(void) {
         unsigned char back = 0;
         cmd(0x20);
         if (wait_read()) back = inb(PS2_DATA);
-        tnd_printf("  [ps2] config byte after : 0x%x  (want bit6=0x40 set, bit4=0)\n",
+        tnd_printf("  [ps2] config byte after : 0x%x  (want bit6=0x40 set, bit4=0)\r\n",
                    (unsigned)back);
     }
 
@@ -318,7 +318,7 @@ static int ps2_hw_init(void) {
 
     gCtx.ready = 1;
     (void)mouse_init(&gCtx);
-    tnd_puts("  [ps2] 8042 ready\n");
+    tnd_puts("  [ps2] 8042 ready\r\n");
     return 1;
 }
 
@@ -362,14 +362,14 @@ int tnx_main(void) {
     tnd_puts("  ================================================\r\n");
 
     rc = api->drv_register(&gDesc);       /* 登记 -> 内核马上扫设备 -> attach */
-    tnd_printf("  drv_register : %d\n", rc);
+    tnd_printf("  drv_register : %d\r\n", rc);
     if (rc != 0) return rc;
 
     /* **ready == 0 现在才是正常的。**
      * 硬件初始化推迟到第一次读键（见 ps2_hw_init），所以驱动加载完的这一刻
      * 8042 还没被碰过 —— 这是刻意的，碰了会让固件在 ExitBootServices 收尾时卡死。 */
     if (!gCtx.ready)
-        tnd_puts("  8042 is untouched -- it will be initialised on the first key read.\n");
+        tnd_puts("  8042 is untouched -- it will be initialised on the first key read.\r\n");
     tnd_puts("  8042 self-test OK.\r\n");
     tnd_puts("  the driver is installed and owns the device.\r\n");
     tnd_puts("  input backend registered -- but it only takes effect AFTER\r\n");
@@ -387,7 +387,7 @@ int tnx_main(void) {
             if (b < 0) continue;
             if (aux) mouse_byte(&gCtx, (unsigned char)b);
         }
-        tnd_printf("  mouse test done: %d packet(s)\n", gCtx.mpkts);
+        tnd_printf("  mouse test done: %d packet(s)\r\n", gCtx.mpkts);
     } else {
         tnd_puts("  mouse: not present (aux init failed).\r\n");
     }
