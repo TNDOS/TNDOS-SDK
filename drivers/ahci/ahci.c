@@ -83,6 +83,12 @@ static void put32(volatile tnd_u8 *p, tnd_u32 v) {
 }
 
 /* 从端口 p 读 count 个扇区到 buf。返回 0 成功。 */
+/* 块设备的读回调。**只读，不写** —— 写盘是下一步的事。 */
+static int ahci_read(tnd_u64 lba, tnd_u32 count, void *buf) {
+    if (count > 128) return -1;        /* 一次最多 64 KB，够文件系统用了 */
+    return port_read(0, lba, (tnd_u16)count, buf);
+}
+
 static int port_read(int port, tnd_u64 lba, tnd_u16 count, void *buf) {
     tnd_u64 pr = gCtx.abar + AHCI_PORT + (tnd_u64)port * AHCI_PORT_SZ;
     volatile tnd_u8 *hdr = gCmdList;          /* 命令头，32 字节 */
@@ -282,6 +288,30 @@ static void *attach(const TND_DEVICE *dev) {
         } else {
             tnd_puts("  [ahci] not a FAT boot sector (unexpected)\n");
         }
+    }
+
+    /* ---------------------------------------------------------------
+     * **把「读扇区」交给内核。**
+     *
+     * 这一句是 DIR 能在 ExitBootServices 之后继续工作的前提：
+     * 在那之前内核的文件系统一直走固件的 SimpleFileSystem，退出后就没。
+     * 内核那边有 blk 层接住这个回调，fat 层在它上面挂 FAT16。
+     *
+     * 驱动只管读扇区，**不管文件系统** —— 谁换谁都不影响对方。
+     * --------------------------------------------------------------- */
+    {
+        static TND_BLOCK bsd;
+        int rc;
+        bsd.StructSize = sizeof(TND_BLOCK);
+        bsd.Name       = "AHCI0";
+        bsd.SectorSize = 512;
+        bsd.Reserved   = 0;
+        bsd.Sectors    = 0;          /* 未知：内核那边就不做出界检查 */
+        bsd.Read       = ahci_read;
+        rc = tnd_api()->blk_register(&bsd);
+        tnd_printf("  [ahci] blk_register : %d\n", rc);
+        if (rc == 0)
+            tnd_puts("  [ahci] ** the kernel can now read sectors without any firmware **\n");
     }
 
     tnd_puts("  [ahci] writing, and hooking this into the file system, are next.\n");
