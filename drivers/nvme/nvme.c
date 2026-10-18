@@ -329,8 +329,33 @@ static void *attach(const TND_DEVICE *dev) {
 }
 
 static int nvme_blk_read(tnd_u64 lba, tnd_u32 count, void *buf) {
-    if (count != 1) return -1;      /* 现在一次只读一个 LBA，够文件系统用了 */
-    return nvme_read(1, lba, 1, (tnd_u64)(tnd_size)buf) ? 0 : -1;
+    /* **必须支持多扇区。**
+     *
+     * 原来这里写着 count != 1 就返回失败，理由是"文件系统一次只要一个" ——
+     * 那是错的：GPT 解析要一次读 8 个扇区（分区表项数组），于是
+     * find_esp_gpt 必然失败，退回探测，而 GPT 盘上探测是探测不到的。
+     * 真机的 ESP 就在 GPT 分区里 —— 这条不修，前面找控制器找得再对也白搭。
+     *
+     * nvme_read 本来就支持 nlb > 1，直接把 count 传下去就行。 */
+    /* **一扇区一扇区地读，循环凑够。**
+     *
+     * 不能直接把 count 传给 nvme_read —— 那个函数只填 PRP1（PRP2 恒为 0），
+     * 所以一次命令的数据必须落在**同一个 4 KB 页**里。而文件系统的缓冲不保证
+     * 页对齐：fat.c 里的 GPT 分区表项数组是 static UINT8[4096]，对齐只有 8，
+     * 一次读 8 个扇区必然跨页 —— 读回来的会是错的东西，还不会报错。
+     *
+     * 真机上就是 GPT + NVMe，这条路上必须稳。所以按 512 字节拆开：
+     * 单个扇区永远在页内，不需要 PRP 列表。做 PRP 列表是下一步的事。 */
+    {
+        tnd_u8 *p = (tnd_u8 *)buf;
+        tnd_u32 i;
+        if (count == 0 || count > 128) return -1;   /* 128 * 512 = 64 KB */
+        for (i = 0; i < count; i++) {
+            if (!nvme_read(1, lba + i, 1, (tnd_u64)(tnd_size)(p + (tnd_size)i * 512)))
+                return -1;
+        }
+        return 0;
+    }
 }
 
 /* ===================== 管理队列（Admin Queue）=====================
