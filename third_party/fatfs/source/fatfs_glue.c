@@ -19,6 +19,22 @@ extern int  blk_count(void);
 extern int  blk_read(int idx, unsigned long long lba, unsigned int count, void *buf);
 extern void *t_memcpy(void *d, const void *s, unsigned long long n);
 
+/* ============================================================================
+ * **卷起点：FatFs 挂的是"驱动器"，而我们要挂的是分区。**
+ *
+ * FatFs 的 disk_read 收到的是**卷内相对扇区号**（0 = 引导扇区）。
+ * 而真实盘上，ESP 在 GPT 的某个分区里，起点不是 0。
+ *
+ * FatFs 有个 FF_MULTI_PARTITION 能按分区挂，但那个只认 MBR —— GTP 盘上
+ * 它看到的是一张保护性 MBR（类型 0xEE），用不了。
+ *
+ * 所以这里走另一条：**由 fat.c 自己用 GPT/MBR 解析找到卷起点**，
+ * 记在下面这个变量里，disk_read 把它加回去。职责很干净：
+ *   fat.c     负责"卷在哪"（GPT/MBR/探测）
+ *   这一层    负责"卷内偏移 -> 物理 LBA"
+ * ==========================================================================*/
+unsigned long long gFatVolBase = 0;
+
 /* 一个物理驱动器对应一个已注册的块设备 */
 static int drive_to_blk(BYTE pdrv) {
     if ((int)pdrv >= blk_count()) return -1;
@@ -36,7 +52,8 @@ DSTATUS disk_initialize(BYTE pdrv) {
 DRESULT disk_read(BYTE pdrv, BYTE *buff, LBA_t sector, UINT count) {
     int b = drive_to_blk(pdrv);
     if (b < 0) return RES_PARERR;
-    if (blk_read(b, (unsigned long long)sector, (unsigned int)count, buff) != 0) return RES_ERROR;
+    if (blk_read(b, gFatVolBase + (unsigned long long)sector,
+                 (unsigned int)count, buff) != 0) return RES_ERROR;
     return RES_OK;
 }
 
