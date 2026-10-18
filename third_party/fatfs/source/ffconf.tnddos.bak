@@ -1,0 +1,51 @@
+/* ============================================================================
+ * FatFs R0.16 配置 —— TNDDOS 用
+ *
+ * 原则：**只开我们真的用得上的东西**。
+ * 每多开一项，就要多背一份代码和一类 bug。
+ * ==========================================================================*/
+#ifndef FFCONF_DEF
+#define FFCONF_DEF 80286
+
+#define FF_FS_READONLY 1      /* 只读。写盘是后面单独一步，不混在这里。 */
+#define FF_FS_MINIMIZE 1      /* 去掉 f_lseek / f_truncate / f_sync 等写相关 */
+#define FF_USE_FIND    1      /* f_findfirst —— dir 需要 */
+#define FF_USE_MKFS    0
+#define FF_USE_FASTSEEK 0
+#define FF_USE_EXPAND  0
+#define FF_USE_CHMOD   0
+#define FF_USE_LABEL   1      /* 卷标，dir 显示要用 */
+#define FF_USE_FORWARD 0
+
+/* **长文件名关掉。** 打开它就要 ffunicode.c（2MB 的 Unicode 表），
+ * 而我们现阶段只需要 8.3 名字就能跑起来。等真的要显示长名字再说。 */
+#define FF_USE_LFN     0
+#define FF_MAX_LFN     255
+#define FF_LFN_UNICODE 0
+#define FF_LFN_BUF     255
+#define FF_SFN_BUF     12
+#define FF_STRF_ENCODE 0
+
+#define FF_FS_RPATH   2      /* f_chdir / f_getcwd —— 用户明确要求 cd 不能被拦 */
+#define FF_VOLUMES    4
+#define FF_STR_VOLUME_ID 0
+#define FF_VOLUME_STRS  "ABC"
+#define FF_MULTI_PARTITION 0
+#define FF_MIN_SS     512
+#define FF_MAX_SS     512     /* 我们只支持 512 字节扇区 —— blk 层也是这么要求的 */
+#define FF_LBA64      0
+#define FF_MIN_GPT    0
+#define FF_USE_TRIM   0
+#define FF_FS_TINY    0
+#define FF_FS_EXFAT   0
+#define FF_FS_NORTC   1       /* 没有 RTC，时间戳给固定值 */
+#define FF_NORTC_MON  1
+#define FF_NORTC_MDAY 1
+#define FF_NORTC_YEAR 2026
+#define FF_FS_NOFSINFO 0
+#define FF_FS_LOCK    0
+#define FF_FS_REENTRANT 0
+
+#define FF_CODE_PAGE  437
+#define FF_USE_STRFUNC 0
+#endif
