@@ -80,10 +80,30 @@ DRESULT disk_ioctl(BYTE pdrv, BYTE cmd, void *buff) {
     }
 }
 
-/* ---- FasFs 需要的 libc 子集 ----
- * ff.c 里是 #include <string.h> 然后调 memcpy/memset/memcmp；
- * 我们提供同名符号，ff.c 一个字都不用改，换版本也不会冲突。 */
-void *memcpy(void *d, const void *s, unsigned long long n) { return t_memcpy(d, s, n); }
+/* ============================================================================
+ * FatFs 需要的 libc 子集
+ *
+ * **用标准名字，不改名。**
+ *
+ * 走过两次弯路，两条都记下来：
+ *
+ *   弯路一 在 ffconf.h 里 #define memcpy ff_memcpy
+ *          -> 那个宏会漏进 <string.h>，把 Windows SDK 自己的声明也改了名，
+ *             于是报 "conflicting types for 'ff_memset'"，而错误指向 SDK 头文件。
+ *
+ *   弯路二 用 -Dmemcpy=ff_memcpy 传编译参数
+ *          -> 影响整个编译单元，内核其余部分也被牵连。
+ *
+ * 正解就是**直接用标准名字**：内核里根本没有 memcpy 这个符号（我们叫 t_memcpy），
+ * 所以不会撞车；而 <string.h> 的声明恰好和这里的定义一致。
+ *
+ * 签名必须和 size_t 对齐 —— Win64 上 size_t 是 unsigned long long。
+ * 这一条也踩过：写成 unsigned int 会报 "conflicting types"，
+ * 而那个错误离"我在给 FatFs 配 libc"看起来很远。
+ * ==========================================================================*/
+void *memcpy(void *d, const void *s, unsigned long long n) {
+    return t_memcpy(d, s, (unsigned long long)n);
+}
 void *memset(void *d, int c, unsigned long long n) {
     unsigned char *p = (unsigned char *)d;
     while (n--) *p++ = (unsigned char)c;
@@ -93,4 +113,12 @@ int memcmp(const void *a, const void *b, unsigned long long n) {
     const unsigned char *x = (const unsigned char *)a, *y = (const unsigned char *)b;
     while (n--) { if (*x != *y) return (int)*x - (int)*y; x++; y++; }
     return 0;
+}
+/* f_chdir / f_getcwd 要用 strchr（FF_FS_RPATH = 2） */
+char *strchr(const char *s, int c) {
+    while (*s) {
+        if (*s == (char)c) return (char *)s;
+        s++;
+    }
+    return (c == 0) ? (char *)s : 0;
 }
