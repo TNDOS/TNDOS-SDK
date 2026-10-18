@@ -62,11 +62,13 @@ static int  nvme_admin(tnd_u8 opcode, tnd_u32 nsid, tnd_u32 cdw10, tnd_u32 cdw11
 static tnd_u32 db_stride(void);
 static int  nvme_create_io_queues(void);
 static int  nvme_read(tnd_u32 nsid, tnd_u64 slba, tnd_u32 nlb, tnd_u64 buf);
+static int  nvme_write(tnd_u32 nsid, tnd_u64 slba, tnd_u32 nlb, tnd_u64 buf);
 
 /* 块设备的读回调：文件系统按 512 字节扇区问，这里按 namespace 的 LBA 答。
  * **两者的单位必须一致** —— 下面那个 1 就是"一次一个 LBA"，
  * 而单位是不是 512 取决于 namespace 的 LBA format。挂不上 FAT 就说明假设错了。 */
 static int nvme_blk_read(tnd_u64 lba, tnd_u32 count, void *buf);
+static int nvme_blk_write(tnd_u64 lba, tnd_u32 count, const void *buf);
 
 typedef struct {
     tnd_u64 base;
@@ -319,6 +321,7 @@ static void *attach(const TND_DEVICE *dev) {
         bsd.Reserved   = 0;
         bsd.Sectors    = 0;
         bsd.Read       = nvme_blk_read;
+        bsd.Write      = nvme_blk_write;
         brc = tnd_api()->blk_register(&bsd);
         tnd_printf("  [nvme] blk_register : %d\n", brc);
         if (brc == 0)
@@ -326,6 +329,18 @@ static void *attach(const TND_DEVICE *dev) {
     }
 
     return &gCtx;
+}
+
+static int nvme_blk_write(tnd_u64 lba, tnd_u32 count, const void *buf) {
+    const tnd_u8 *p = (const tnd_u8 *)buf;
+    tnd_u32 i;
+    if (count == 0 || count > 128) return -1;
+    /* 和读一样按扇区拆：nvme_rw 只填 PRP1，一次命令的数据必须在一个 4KB 页内 */
+    for (i = 0; i < count; i++) {
+        if (!nvme_write(1, lba + i, 1, (tnd_u64)(tnd_size)(p + (tnd_size)i * 512)))
+            return -1;
+    }
+    return 0;
 }
 
 static int nvme_blk_read(tnd_u64 lba, tnd_u32 count, void *buf) {
@@ -505,12 +520,15 @@ static int nvme_create_io_queues(void) {
  *   cdw12 = **NLB（0 基）**，也就是「块数 - 1」
  *
  * 完成队列的相位位和 CQ0 是同一套规矩，只是下标独立。 */
-static int nvme_read(tnd_u32 nsid, tnd_u64 slba, tnd_u32 nlb, tnd_u64 buf) {
+static int nvme_rw(tnd_u8 opc, tnd_u32 nsid, tnd_u64 slba, tnd_u32 nlb, tnd_u64 buf) {
     volatile tnd_u32 *sq = (volatile tnd_u32 *)(tnd_size)gIosq + (tnd_size)gIoSqTail * 16;
     tnd_u32 cid = ++gCid;
     long i;
 
-    sq[0]  = 0x02u | (cid << 16);
+    /* **读和写只差 opcode**：0x02 = Read，0x01 = Write。
+     * 其余字段（NSID / PRP1 / SLBA / NLB）完全一样，所以合成一个函数。
+     * 两个函数各抄一遍的话，改一处忘一处是迟早的事。 */
+    sq[0]  = (tnd_u32)opc | (cid << 16);
     sq[1]  = nsid;
     sq[2]  = 0; sq[3]  = 0; sq[4]  = 0; sq[5]  = 0;
     sq[6]  = (tnd_u32)(buf & 0xFFFFFFFFu);
@@ -532,12 +550,20 @@ static int nvme_read(tnd_u32 nsid, tnd_u64 slba, tnd_u32 nlb, tnd_u64 buf) {
             gIoCqHead++;
             if (gIoCqHead >= IO_DEPTH) { gIoCqHead = 0; gIoCqPhase ^= 1u; }
             wr32(gCtx.base, cq_db(1), gIoCqHead);
-            if (st) { tnd_printf("  [nvme]   read status %d\n", (int)st); return 0; }
+            if (st) { tnd_printf("  [nvme]   rw status %d\n", (int)st); return 0; }
             return 1;
         }
     }
-    tnd_puts("  [nvme]   ** read: no completion **\n");
+    tnd_puts("  [nvme]   ** rw: no completion **\n");
     return 0;
+}
+
+static int nvme_read(tnd_u32 nsid, tnd_u64 slba, tnd_u32 nlb, tnd_u64 buf) {
+    return nvme_rw(0x02, nsid, slba, nlb, buf);
+}
+
+static int nvme_write(tnd_u32 nsid, tnd_u64 slba, tnd_u32 nlb, tnd_u64 buf) {
+    return nvme_rw(0x01, nsid, slba, nlb, buf);
 }
 
 /* 把 gIdBuf 里的一段定长 ASCII 打出来（去掉尾部空格） */

@@ -17,6 +17,7 @@
 /* 内核 blk 层的三个函数（签名见 tnd.h / tnd_api.h） */
 extern int  blk_count(void);
 extern int  blk_read(int idx, unsigned long long lba, unsigned int count, void *buf);
+extern int  blk_write(int idx, unsigned long long lba, unsigned int count, const void *buf);
 extern void *t_memcpy(void *d, const void *s, unsigned long long n);
 
 /* ============================================================================
@@ -58,8 +59,11 @@ DRESULT disk_read(BYTE pdrv, BYTE *buff, LBA_t sector, UINT count) {
 }
 
 DRESULT disk_write(BYTE pdrv, const BYTE *buff, LBA_t sector, UINT count) {
-    (void)pdrv; (void)buff; (void)sector; (void)count;
-    return RES_WRPRT;      /* 只读挂载 —— 写盘是下一步的事 */
+    int b = drive_to_blk(pdrv);
+    if (b < 0) return RES_PARERR;
+    if (blk_write(b, gFatVolBase + (unsigned long long)sector,
+                  (unsigned int)count, buff) != 0) return RES_ERROR;
+    return RES_OK;
 }
 
 DRESULT disk_ioctl(BYTE pdrv, BYTE cmd, void *buff) {
