@@ -82,9 +82,40 @@ void tnd_printf(const char *fmt, ...) {
 }
 
 /* ------------------------------------------------------------------ 环境 */
-int         tnd_argc(void) { return (gApi && gApi->argc) ? gApi->argc() : 0; }
-const char *tnd_argv(int i) { return (gApi && gApi->argv) ? gApi->argv(i) : ""; }
-const char *tnd_env(const char *n) { return (gApi && gApi->env) ? gApi->env(n) : ""; }
+/* ============================================================================
+ * **TND_STOP_TAIL：阻止编译器把包装函数优化成尾调用。**
+ *
+ * 这些包装函数的形状都是 `return gApi->fn(...)`。clang -O2 看到这种形状会
+ * 生成 `popq %rbp; jmpq *%rax` —— 尾调用：把返回地址留给被调的那个内核函数，
+ * 等于让内核函数直接返回到**程序的调用者**，跨过了这一层 SysV 调用本该
+ * 恢复的栈帧。
+ *
+ * 对这个运行时来说这是**整类**风险，不是个别函数：本文件里所有
+ * `return gApi->fn(...)` 都有这个形状。返回 void 的那几个无所谓
+ *（尾调用不改变可观察行为），但**返回值的一律加这道屏障**。
+ *
+ * 屏障本身是一条空 asm，带读写约束 —— 它让值成为“有副作用”的，
+ * 编译器就不敢跨过它做尾调用。代价是一条 mov + ret。
+ * ==========================================================================*/
+#define TND_STOP_TAIL(v)  __asm__ __volatile__("" : "+r"(v) : : "memory")
+
+int tnd_argc(void) {
+    int r = 0;
+    if (gApi && gApi->argc) { r = gApi->argc(); TND_STOP_TAIL(r); }
+    return r;
+}
+
+const char *tnd_argv(int i) {
+    const char *r = "";
+    if (gApi && gApi->argv) { r = gApi->argv(i); TND_STOP_TAIL(r); }
+    return r;
+}
+
+const char *tnd_env(const char *n) {
+    const char *r = "";
+    if (gApi && gApi->env) { r = gApi->env(n); TND_STOP_TAIL(r); }
+    return r;
+}
 
 /* ------------------------------------------------------------------ 句柄 */
 int tnd_open(const char *p, int f) { return gApi->open(p, f); }
