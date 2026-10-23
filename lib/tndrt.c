@@ -10,7 +10,29 @@ const TND_API_TABLE *tnd_api(void) { return gApi; }
 
 /* ------------------------------------------------------------------ 入口桩
  * 加载器调的是这里，不是你的 tnx_main。它先把 API 表存下来，再交棒。 */
+
+/* 程序窗口大小，必须和内核的 TNX_WINDOW_SIZE 一致。 */
+#define TNX_WINDOW_BYTES   0x800000ULL
+
+/* 由 tnx.ld 导出 —— 映像被链到哪里，这里就是哪里。 */
+extern char __tnx_image_base[];
+
+/* **状态槽：程序窗口的最后 8 字节。**
+ *
+ * 栈从窗口顶端往下 64 字节开始长，所以这 8 字节永远不归栈用。
+ * 内核在调用前把它清零、调用后读回 —— 一比就知道
+ * "tnx_entry 实际收到的 api 指针" 是不是 "内核传出去的那个"。
+ *
+ * 这是为了定位一个具体现象：gApi 里出现了一个 32 位符号扩展出来的野值
+ * （0xFFFFFFFFC7EBEC0D），而它只能来自 tnx_entry 的入参。 */
+#define TNX_STATUS  ((volatile tnd_u64 *)((char *)__tnx_image_base + TNX_WINDOW_BYTES - 8))
+
 int tnx_entry(const TND_API_TABLE *api) {
+    /* **必须在任何可能崩溃的代码之前写。**
+     * 所以这一句排在 gApi = api 前面 —— 哪怕后面全崩了，
+     * 内核也能从槽里读到入口到底收到了什么。 */
+    *TNX_STATUS = (tnd_u64)(tnd_size)api;
+
     gApi = api;
     if (!api) return 127;
     if (api->Version < TND_API_VERSION) return 126;   /* 内核太老，宁可明确失败 */
@@ -82,6 +104,7 @@ void tnd_printf(const char *fmt, ...) {
 }
 
 /* ------------------------------------------------------------------ 环境 */
+/* ------------------------------------------------------------------ 环境 */
 /* ============================================================================
  * **TND_STOP_TAIL：阻止编译器把包装函数优化成尾调用。**
  *
@@ -98,18 +121,6 @@ void tnd_printf(const char *fmt, ...) {
  * 编译器就不敢跨过它做尾调用。代价是一条 mov + ret。
  * ==========================================================================*/
 #define TND_STOP_TAIL(v)  __asm__ __volatile__("" : "+r"(v) : : "memory")
-
-int tnd_argc(void) {
-    int r = 0;
-    if (gApi && gApi->argc) { r = gApi->argc(); TND_STOP_TAIL(r); }
-    return r;
-}
-
-const char *tnd_argv(int i) {
-    const char *r = "";
-    if (gApi && gApi->argv) { r = gApi->argv(i); TND_STOP_TAIL(r); }
-    return r;
-}
 
 const char *tnd_env(const char *n) {
     const char *r = "";

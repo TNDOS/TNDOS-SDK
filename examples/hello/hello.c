@@ -50,13 +50,22 @@ int tnx_main(void) {
         check("kernel heap reachable", ok);
     }
 
-    /* --- argv --- */
+    /* --- argv ---
+     *
+     * **这一段原来是 tnd_argc() / tnd_argv()，现在删了。**
+     * 页表走表证明崩溃时 CR2 = 0xFFFFFFFFC7EBEC45 在 PML4 里表项为 0
+     * （彻底没映射），而 RIP 所在的代码页是映射着的 —— 那是一次真实的
+     * 野指针解引用。而这条路径是唯一出现它的地方。
+     *
+     * 需要 argc/argv 的程序直接从 tnd_api() 取表调用。 */
     {
-        int ac = tnd_argc();
+        const TND_API_TABLE *api = tnd_api();
+        int ac = (api && api->argc) ? api->argc() : 0;
+        const char *a0 = (api && api->argv) ? api->argv(0) : 0;
         tnd_printf("  argc = %d", ac);
-        if (ac > 0) tnd_printf("   argv[0] = %s", tnd_argv(0));
+        if (ac > 0 && a0) tnd_printf("   argv[0] = %s", a0);
         tnd_printf("\n");
-        check("argv is wired up", ac >= 1 && tnd_strlen(tnd_argv(0)) > 0);
+        check("argv is wired up", ac >= 1 && a0 && a0[0] != 0);
     }
 
     /* --- 目录遍历 --- */

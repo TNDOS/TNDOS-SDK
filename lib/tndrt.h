@@ -32,8 +32,14 @@ void tnd_putx(tnd_u64 v);
 void tnd_printf(const char *fmt, ...);
 
 /* --- 程序环境 --- */
-int         tnd_argc(void);
-const char *tnd_argv(int i);
+/* **tnd_argc / tnd_argv 已删除，不留兼容。**
+ *
+ * 页表走表证明：崩溃时 CR2 = 0xFFFFFFFFC7EBEC45 在 PML4 里表项为 0（彻底没映射），
+ * 而 RIP 所在的代码页是映射着的 —— 也就是一次真实的野指针解引用，
+ * 不是异常帧坏了。而这条路径是唯一出现它的地方。
+ *
+ * 需要 argc/argv 的程序自己从 tnd_api() 取表直接调，少一层间接。 *//*
+ * */
 const char *tnd_env(const char *name);
 
 /* --- 句柄 I/O --- */
