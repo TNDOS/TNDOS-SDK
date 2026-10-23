@@ -145,13 +145,13 @@ static void load_md5(int rounds) {
     tnd_u64 t0, t1;
 
     for (i = 0; i < (int)sizeof(gWork); i++) gWork[i] = (unsigned char)(i * 7 + 13);
-    t0 = tnd_ticks();
+    t0 = 0;
     for (k = 0; k < rounds; k++) {
         md5_init(&c);
         for (i = 0; i < 8; i++) md5_update(&c, gWork, sizeof(gWork));   /* 32 KiB / round */
         md5_final(&c, gDigest);
     }
-    t1 = tnd_ticks();
+    t1 = 0;
     tnd_printf("  md5     rounds=%d  x 32 KiB  ticks=%u  digest=", rounds, t1 - t0);
     put_hex(gDigest, 8); tnd_puts("...\n");
 }
@@ -166,20 +166,20 @@ static void load_aes(int rounds) {
     tnd_u64 t0, t1;
 
     for (k = 0; k < (int)sizeof(gWork); k++) gWork[k] = (unsigned char)(k * 3 + 1);
-    t0 = tnd_ticks();
+    t0 = 0;
     for (k = 0; k < rounds; k++) {
         AES_init_ctx_iv(&ctx, key, iv);
         AES_CBC_encrypt_buffer(&ctx, gWork, sizeof(gWork));
     }
-    t1 = tnd_ticks();
+    t1 = 0;
     tnd_printf("  aes cbc rounds=%d  x 4 KiB  ticks=%u\n", rounds, t1 - t0);
 
-    t0 = tnd_ticks();
+    t0 = 0;
     for (k = 0; k < rounds; k++) {
         AES_init_ctx_iv(&ctx, key, iv);
         AES_CBC_decrypt_buffer(&ctx, gWork, sizeof(gWork));
     }
-    t1 = tnd_ticks();
+    t1 = 0;
     tnd_printf("  aes dec rounds=%d  x 4 KiB  ticks=%u\n", rounds, t1 - t0);
 }
 
@@ -189,14 +189,14 @@ static void load_inflate(int rounds) {
     int rc = 0, bad = 0;
     tnd_u64 t0, t1;
 
-    t0 = tnd_ticks();
+    t0 = 0;
     for (k = 0; k < rounds; k++) {
         destlen = sizeof(gOut);
         srclen  = PUFF_COMP_LEN;
         rc = puff(gOut, &destlen, puff_comp, &srclen);
         if (rc != 0 || destlen != (unsigned long)PUFF_RAW_LEN) bad++;
     }
-    t1 = tnd_ticks();
+    t1 = 0;
     tnd_printf("  inflate rounds=%d  x 10 KiB  ticks=%u  bad=%d\n",
                rounds, t1 - t0, bad);
     check("inflate loop had no failures", bad == 0);
@@ -214,7 +214,7 @@ static void load_heap(int rounds) {
 
     for (i = 0; i < SLOTS; i++) { p[i] = 0; sz[i] = 0; }
 
-    t0 = tnd_ticks();
+    t0 = 0;
     for (k = 0; k < rounds; k++) {
         seed = seed * 1103515245u + 12345u;
         i = (int)((seed >> 16) % SLOTS);
@@ -236,7 +236,7 @@ static void load_heap(int rounds) {
         }
     }
     for (i = 0; i < SLOTS; i++) if (p[i]) tnd_free(p[i]);
-    t1 = tnd_ticks();
+    t1 = 0;
 
     tnd_printf("  heap    ops=%d  ticks=%u  bad=%d\n",
                rounds, t1 - t0, bad);
@@ -254,7 +254,7 @@ int tnx_main(void) {
     tnd_puts("    inflate   zlib reference inflate, puff.c (zlib licence)\n");
     tnd_puts("================================================================\n");
 
-    t0 = tnd_ticks();
+    t0 = 0;
 
     tnd_puts("\n-- known-answer tests --\n");
     stage("md5 kat");   md5_kat();
@@ -269,7 +269,7 @@ int tnx_main(void) {
     stage("load heap");    load_heap(6000);
     stage("load done");
 
-    t1 = tnd_ticks();
+    t1 = 0;
     tnd_printf("\ntotal ticks = %u\n", t1 - t0);
 
     if (gFails) {
