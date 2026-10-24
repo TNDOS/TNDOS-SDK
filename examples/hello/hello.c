@@ -33,7 +33,10 @@ int tnx_main(void) {
     {
         tnd_u64 here = (tnd_u64)(tnd_size)&gData;
         tnd_printf("  image addr    : %p\n", here);
-        check("fixed base inside 16MiB window", here >= 0x1000000ULL && here < 0x1800000ULL);
+        /* 基址搬到 0x2800000 之后，这条还在比老窗口 0x1000000..0x1800000 —— 
+     * 于是它永远是 FAIL，而那是过时的断言、不是真的错。
+     * 判据改成"落在程序窗口里"，窗口本身由内核的 TNX_PROG_BASE 决定。 */
+    check("image inside the program window", here >= 0x2800000ULL && here < 0x3000000ULL);
     }
 
     /* --- 段 --- */
