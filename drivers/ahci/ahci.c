@@ -29,11 +29,42 @@ static tnd_u32 mmio_read(tnd_u64 base, tnd_u32 off) {
 }
 
 
+/* ============================================================================
+ * **错误码：把「坏了」分成几种可以区分的情况。**
+ *
+ * 原来只有 -2/-3/-4 三个数字，屏幕上只有一句 read timed out —— 但「超时」、
+ * 「设备报错」、「端口根本没起来」是三件完全不同的事：
+ *
+ *   超时         设备没回应：线缆、盘不认命令、电源
+ *   设备错(TFES) 设备回应了但拒绝：坏扇区、越界、命令不被支持
+ *   端口没起来   ST/CR/FRE 没置上：控制器本身或 MMIO 有问题
+ *   没有盘       找不到 ATA 端口：模式不对（RAID/IDE）或盘没插
+ *
+ * 分不开，就只能整机卡死；分得开，上层才能决定是重试、是报错、还是换盘。 */
+#define AHCI_E_ARG      (-1)   /* 参数 */
+#define AHCI_E_DEV      (-2)   /* 设备报错 (TFES) */
+#define AHCI_E_TIMEOUT  (-3)   /* 等不到完成 */
+#define AHCI_E_NOTRUN   (-4)   /* 端口没进入运行状态 */
+#define AHCI_E_NOPORT   (-5)   /* 没有可用的 ATA 端口 */
+
+static const char *ahci_err_text(int rc) {
+    switch (rc) {
+    case AHCI_E_ARG:     return "bad argument";
+    case AHCI_E_DEV:     return "device error (TFES)";
+    case AHCI_E_TIMEOUT: return "timeout -- device did not answer";
+    case AHCI_E_NOTRUN:  return "port did not start (ST/CR)";
+    case AHCI_E_NOPORT:  return "no ATA port -- wrong SATA mode?";
+    default:             return "unknown";
+    }
+}
+
 typedef struct {
     tnd_u64 abar;
     tnd_u32 cap, pi, vs;
     int     ports;
     int     found;
+    int     diskPort;   /* 第一个 ATA 硬盘所在的端口；-1 = 没有 */
+    tnd_u64 sectors;    /* IDENTIFY 得到的容量，0 = 未知 */
 } AHCI_CTX;
 
 static AHCI_CTX gCtx;
@@ -66,6 +97,8 @@ static AHCI_CTX gCtx;
 #define GHC_AE   0x80000000u
 
 #define ATA_READ_DMA_EXT 0x25
+#define ATA_WRITE_DMA_EXT 0x35
+#define ATA_IDENTIFY     0xEC
 
 static void mmio_write(tnd_u64 base, tnd_u32 off, tnd_u32 v) {
     *(volatile tnd_u32 *)(tnd_size)(base + off) = v;
@@ -84,15 +117,83 @@ static void put32(volatile tnd_u8 *p, tnd_u32 v) {
 
 /* 从端口 p 读 count 个扇区到 buf。返回 0 成功。 */
 /* 前置声明：port_read 定义在下面，而 ahci_read 要用它。 */
-static int port_read(int port, tnd_u64 lba, tnd_u16 count, void *buf);
+static int port_rw(int port, tnd_u64 lba, tnd_u16 count, void *buf, int wr);
 
-/* 块设备的读回调。**只读，不写** —— 写盘是下一步的事。 */
-static int ahci_read(tnd_u64 lba, tnd_u32 count, void *buf) {
-    if (count > 128) return -1;        /* 一次最多 64 KB，够文件系统用了 */
-    return port_read(0, lba, (tnd_u16)count, buf);
+static TND_ABI int ahci_st_read(void *ctx, tnd_u64 lba, tnd_u32 count, void *buf) {
+    (void)ctx;
+    if (gCtx.diskPort < 0) return TND_ST_E_NODEV;
+    return port_rw(gCtx.diskPort, lba, (tnd_u16)count, buf, 0);
 }
 
-static int port_read(int port, tnd_u64 lba, tnd_u16 count, void *buf) {
+static TND_ABI int ahci_st_write(void *ctx, tnd_u64 lba, tnd_u32 count, const void *buf) {
+    (void)ctx;
+    if (gCtx.diskPort < 0) return TND_ST_E_NODEV;
+    return port_rw(gCtx.diskPort, lba, (tnd_u16)count, (void *)buf, 1);
+}
+static int port_identify(int port, void *buf);
+
+/* 块设备的读回调。**只读，不写** —— 写盘是下一步的事。 */
+/* 带上下文的版本：单盘驱动，ctx 用不上，但走同一条新路。 */
+/* **IDENTIFY DEVICE：问容量。**
+ *
+ * 0xEC 返回 512 字节，AHCI 下同样走 PRDT（不是那条 PIO 的老路）。
+ * 容量看 word 100..103（LBA48）：低 16 位在 100、高 16 位在 101…
+ * 简化：先看 word 60..61（LBA28），为 0 再看 100..103。
+ *
+ * 不填这个的话块层没法做边界检查（Sectors=0），分区工具也无从知道盘多大。 */
+static int port_identify(int port, void *buf) {
+    tnd_u64 pr = gCtx.abar + AHCI_PORT + (tnd_u64)port * AHCI_PORT_SZ;
+    volatile tnd_u8 *hdr = gCmdList;
+    volatile tnd_u8 *cfis = gCmdTable;
+    volatile tnd_u8 *prdt = gCmdTable + 128;
+    tnd_u32 cmd;
+    int i;
+
+    cmd = mmio_read(pr, P_CMD) & ~(CMD_ST | CMD_FRE);
+    mmio_write(pr, P_CMD, cmd);
+    for (i = 0; i < 100000; i++) if (!(mmio_read(pr, P_CMD) & (CMD_CR | CMD_FR))) break;
+    mmio_write(pr, P_IS, 0xFFFFFFFFu);
+
+    for (i = 0; i < 1024; i++) gCmdList[i] = 0;
+    for (i = 0; i < 256; i++)  gFis[i] = 0;
+    for (i = 0; i < 256; i++)  gCmdTable[i] = 0;
+
+    mmio_write(pr, P_CLB,  (tnd_u32)(tnd_size)gCmdList);
+    mmio_write(pr, P_CLBU, 0);
+    mmio_write(pr, P_FB,   (tnd_u32)(tnd_size)gFis);
+    mmio_write(pr, P_FBU,  0);
+
+    put32(prdt + 0,  (tnd_u32)(tnd_size)buf);
+    put32(prdt + 4,  0);
+    put32(prdt + 8,  0);
+    put32(prdt + 12, 511u);                /* 512 字节 - 1 */
+
+    put16(hdr + 0, 5);
+    put16(hdr + 2, 1);
+    put32(hdr + 4, 512);
+    put32(hdr + 8, (tnd_u32)(tnd_size)gCmdTable);
+    put32(hdr + 12, 0);
+
+    cfis[0] = 0x27;
+    cfis[1] = 0x80;
+    cfis[2] = ATA_IDENTIFY;
+    cfis[3] = 0;
+    cfis[7] = 0x40;
+
+    mmio_write(pr, P_CMD, mmio_read(pr, P_CMD) | CMD_FRE);
+    for (i = 0; i < 100000; i++) if (mmio_read(pr, P_CMD) & CMD_FR) break;
+    mmio_write(pr, P_CMD, mmio_read(pr, P_CMD) | CMD_ST);
+    for (i = 0; i < 100000; i++) if (mmio_read(pr, P_CMD) & CMD_CR) break;
+
+    mmio_write(pr, P_CI, 1);
+    for (i = 0; i < 1000000; i++) {
+        if (mmio_read(pr, P_IS) & 0x40000000u) return AHCI_E_DEV;
+        if (!(mmio_read(pr, P_CI) & 1)) return 0;
+    }
+    return -3;
+}
+
+static int port_rw(int port, tnd_u64 lba, tnd_u16 count, void *buf, int wr) {
     tnd_u64 pr = gCtx.abar + AHCI_PORT + (tnd_u64)port * AHCI_PORT_SZ;
     volatile tnd_u8 *hdr = gCmdList;          /* 命令头，32 字节 */
     volatile tnd_u8 *cfis = gCmdTable;        /* 命令表前 64 字节是 CFIS */
@@ -100,7 +201,11 @@ static int port_read(int port, tnd_u64 lba, tnd_u16 count, void *buf) {
     tnd_u32 cmd;
     int i;
 
-    if (count == 0) return -1;
+    if (count == 0) return AHCI_E_ARG;
+    if (gCtx.diskPort < 0) {
+        tnd_puts("  [ahci] no ATA port -- check the SATA mode in firmware setup\n");
+        return AHCI_E_NOPORT;
+    }
 
 
 
@@ -146,7 +251,7 @@ static int port_read(int port, tnd_u64 lba, tnd_u16 count, void *buf) {
     /* --- 5. CFIS：Host to Device，READ DMA EXT --- */
     cfis[0] = 0x27;                 /* FIS 类型 */
     cfis[1] = 0x80;                 /* 命令位（写的话这里还要 |0x80 的位序，读就是它） */
-    cfis[2] = ATA_READ_DMA_EXT;
+    cfis[2] = wr ? ATA_WRITE_DMA_EXT : ATA_READ_DMA_EXT;
     cfis[3] = 0;                    /* feature */
     cfis[4] = (tnd_u8)(lba);
     cfis[5] = (tnd_u8)(lba >> 8);
@@ -167,12 +272,11 @@ static int port_read(int port, tnd_u64 lba, tnd_u16 count, void *buf) {
     mmio_write(pr, P_CMD, mmio_read(pr, P_CMD) | CMD_ST);
     for (i = 0; i < 100000; i++) if (mmio_read(pr, P_CMD) & CMD_CR) break;
 
-    tnd_printf("  [ahci] cmd=%x (CR=%d FR=%d ST=%d FRE=%d)\n",
-               (unsigned)mmio_read(pr, P_CMD),
-               (mmio_read(pr, P_CMD) & CMD_CR) ? 1 : 0,
-               (mmio_read(pr, P_CMD) & CMD_FR) ? 1 : 0,
-               (mmio_read(pr, P_CMD) & CMD_ST) ? 1 : 0,
-               (mmio_read(pr, P_CMD) & CMD_FRE) ? 1 : 0);
+    /* 原来这里每条命令打一行 PxCMD —— 定位问题时有用，但正常工作时会刷满屏。
+     * 现在只在**命令没发出去**（CR/FR 没起来）时才报。 */
+    if (!(mmio_read(pr, P_CMD) & CMD_CR))
+        tnd_printf("  [ahci] port not running after start (CMD=%x)\n",
+                   (unsigned)mmio_read(pr, P_CMD));
 
     /* --- 6.5 把摆好的结构原样打出来。
      * 这类错误**只能靠看字节发现** —— 凭记忆摆结构体，摆错一格看不出来，
@@ -191,7 +295,7 @@ static int port_read(int port, tnd_u64 lba, tnd_u16 count, void *buf) {
         tnd_printf("  [ahci] command did not complete (CI=%x CMD=%x TFD=%x IS=%x)\n",
                    (unsigned)mmio_read(pr, P_CI), (unsigned)mmio_read(pr, P_CMD),
                    (unsigned)mmio_read(pr, P_TFD), (unsigned)mmio_read(pr, P_IS));
-        return -4;
+        return AHCI_E_NOTRUN;
     }
 
     for (i = 0; i < 1000000; i++) {
@@ -199,11 +303,11 @@ static int port_read(int port, tnd_u64 lba, tnd_u16 count, void *buf) {
         if (is & 0x40000000u) {                   /* TFES：任务文件错误 */
             tnd_printf("  [ahci] read failed, IS=%x TFD=%x\n",
                        (unsigned)is, (unsigned)mmio_read(pr, P_TFD));
-            return -2;
+            return AHCI_E_DEV;
         }
         if (!(mmio_read(pr, P_CI) & 1)) break;    /* 命令位清了 = 干完了 */
     }
-    if (i >= 1000000) { tnd_puts("  [ahci] read timed out\n"); return -3; }
+    if (i >= 1000000) { tnd_puts("  [ahci] timeout: no completion\n"); return AHCI_E_TIMEOUT; }
 
     return 0;
 }
@@ -229,6 +333,7 @@ static const char *sig_name(tnd_u32 sig) {
 static void *attach(const TND_DEVICE *dev) {
     tnd_u32 pi;
 
+    gCtx.diskPort = -1;
     gCtx.abar = dev->Bar[5] & ~(tnd_u64)0x1F;   /* ABAR 低 5 位是标志，不是地址 */
     if (!gCtx.abar) {
         tnd_puts("  [ahci] BAR5 is zero -- not an AHCI controller?\n");
@@ -258,7 +363,16 @@ static void *attach(const TND_DEVICE *dev) {
         /* bit0-3 = 设备在位（3 表示已就绪，1 表示有设备但还没通） */
         tnd_printf("  [ahci] port %d: ssts=%x  sig=%x  %s\n",
                    p, (unsigned)ssts, (unsigned)sig, sig_name(sig));
-        if ((ssts & 0x0F) == 0x03) gCtx.found++;
+        if ((ssts & 0x0F) != 0x03) continue;
+        gCtx.found++;
+
+        /* **只挑 ATA 硬盘。**
+         *
+         * 0x00000101 = ATA 设备；0xEB140101 = ATAPI（光驱）；0xC33C0101 = SATA 桥。
+         * 原来不判签名、直接拿端口 0 去读 —— 而 QEMU/真机上端口 0 未必是硬盘，
+         * 很可能是个光驱：于是 READ DMA EXT 发给 ATAPI，永远等不到完成，
+         * 屏幕上一句 read timed out。**这不是超时，是问错了设备。** */
+        if (sig == 0x00000101u && gCtx.diskPort < 0) gCtx.diskPort = p;
     }
 
     tnd_printf("  [ahci] %d device(s) present\n", gCtx.found);
@@ -274,7 +388,12 @@ static void *attach(const TND_DEVICE *dev) {
      * 一开始读 LBA 0 拿到全 0，我以为是驱动坏了 —— 其实是问错了地方：
      * **LBA 0 本来就全是 0。** 教训：拿不到预期数据时，
      * 先确认"那里到底该有什么"。 */
-    if (port_read(0, 2048, 1, (void *)gBuf) == 0) {
+    if (gCtx.diskPort < 0) {
+        tnd_puts("  [ahci] no ATA disk on any port -- nothing to register\n");
+        return &gCtx;
+    }
+
+    if (port_rw(gCtx.diskPort, 2048, 1, (void *)gBuf, 0) == 0) {
         tnd_puts("  [ahci] LBA 2048 =");
         for (int i = 0; i < 16; i++) tnd_printf(" %x", (unsigned)gBuf[i]);
         tnd_puts("\n");
@@ -303,21 +422,47 @@ static void *attach(const TND_DEVICE *dev) {
      * 驱动只管读扇区，**不管文件系统** —— 谁换谁都不影响对方。
      * --------------------------------------------------------------- */
     {
-        static TND_BLOCK bsd;
+        /* **走存储接口，不再直接碰块设备表。**
+         * AHCI 是最简单的后端（单盘、单命名空间），用它验证接口够不够用：
+         * 如果它都要特殊处理，说明接口设计错了。 */
+        static TND_STORAGE st;
         int rc;
-        bsd.StructSize = sizeof(TND_BLOCK);
-        bsd.Name       = "AHCI0";
-        bsd.SectorSize = 512;
-        bsd.Reserved   = 0;
-        bsd.Sectors    = 0;          /* 未知：内核那边就不做出界检查 */
-        bsd.Read       = ahci_read;
-        rc = tnd_api()->blk_register(&bsd);
-        tnd_printf("  [ahci] blk_register : %d\n", rc);
+        st.StructSize = sizeof(TND_STORAGE);
+        st.Name       = "AHCI0";
+        st.Ctx        = &gCtx;
+        st.Sectors    = 0;
+        st.SectorSize = 512;
+        st.Read       = ahci_st_read;
+        st.Write      = ahci_st_write;
+        st.Recover    = 0;
+
+        /* **容量必须在注册前问出来。** 原来这段随旧块一起被我删了，
+         * 结果 st.Sectors 一直是 0（块层就不做越界检查了）。 */
+        {
+            static tnd_u8 idbuf[512];
+            tnd_u32 w;
+            tnd_u64 cap48 = 0, cap28 = 0;
+            if (port_identify(gCtx.diskPort, idbuf) == 0) {
+                for (w = 0; w < 4; w++)
+                    cap48 |= (tnd_u64)((tnd_u32)idbuf[200 + w * 2] |
+                                       ((tnd_u32)idbuf[200 + w * 2 + 1] << 8)) << (16 * w);
+                cap28 = (tnd_u64)((tnd_u32)idbuf[120] | ((tnd_u32)idbuf[121] << 8)) |
+                        ((tnd_u64)((tnd_u32)idbuf[122] | ((tnd_u32)idbuf[123] << 8)) << 16);
+                if (cap48 == 0) cap48 = cap28;
+                gCtx.sectors = cap48;
+                tnd_printf("  [ahci] capacity: %u sectors\n", (unsigned)cap48);
+            }
+        }
+        st.Sectors = gCtx.sectors;
+
+        rc = tnd_api()->storage_register(&st);
+        tnd_printf("  [ahci] storage_register : %d (%s)\n", rc, ahci_err_text(rc));
         if (rc == 0)
-            tnd_puts("  [ahci] ** the kernel can now read sectors without any firmware **\n");
+            tnd_puts("  [ahci] ** registered through the storage interface **\n");
     }
 
-    tnd_puts("  [ahci] writing, and hooking this into the file system, are next.\n");
+    tnd_printf("  [ahci] using port %d as the disk\n", gCtx.diskPort);
+    tnd_puts("  [ahci] writing is not implemented yet.\n");
     return &gCtx;
 }
 
@@ -330,6 +475,15 @@ static const TND_DRIVER_DESC gDesc = {
     probe, attach, detach
 };
 
+
+/* **认领阶段（阶段 A，固件还活着）。**
+ *
+ * 现在这里是占位：本驱动还不需要从固件拿东西。以后要把「自己那块设备」
+ * 的现状存下来时（容量、分区、BAR…），写在这里，用 tnd_fw_table() 拿固件，
+ * 用 tnd_handoff_put() 存给阶段 B。
+ *
+ * 返回 0 = 我是驱动，继续；返回 TND_CLAIM_NOT_A_DRIVER = 我不是。 */
+int tnx_devices(void) { return 0; }
 int tnx_main(void) {
     int rc;
     tnd_puts("\r\n  ================================================\r\n");

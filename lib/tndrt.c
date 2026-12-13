@@ -27,6 +27,28 @@ extern char __tnx_image_base[];
  * （0xFFFFFFFFC7EBEC0D），而它只能来自 tnx_entry 的入参。 */
 #define TNX_STATUS  ((volatile tnd_u64 *)((char *)__tnx_image_base + TNX_WINDOW_BYTES - 8))
 
+/* **认领阶段的入口。** 驱动程序覆盖它；普通程序不写，弱符号就是空的。
+ *
+ * 驱动在这个函数里做的事：从固件拿到自己那块设备的现状（型号、容量、
+ * 分区列表……），存进内核保护的交接区。此时 Boot Services 还活着。
+ *
+ * 返回非 0 表示认领失败 —— 内核会记一笔，但不会因此中断启动。 */
+/* **没写 tnx_devices 的程序，就是程序，不是驱动。**
+ *
+ * 有人把普通 TNX 写进 DEVICE= 时，这里负责说清楚，而不是让它在阶段 B
+ * 跑起来、什么设备也不注册，然后让人以为「驱动没生效」。
+ *
+ * 返回值 TND_CLAIM_NOT_A_DRIVER 会让内核跳过这条记录。 */
+__attribute__((weak)) int tnx_devices(void) {
+    /* **先自己说清楚，再告诉系统可以释放。**
+     *
+     * 和 PE 头那段 stub 一样：程序自己喊「这不是那种程序」，然后退出。
+     * 编译器（这里是 SDK）替每个程序都加了这一句，所以没人需要手写。 */
+    tnd_puts("  This TNX is APP, not running of device\r\n");
+    tnd_puts("  released -- remove it from DEVICE= if you did not mean it\r\n");
+    return TND_CLAIM_NOT_A_DRIVER;   /* -1：把我释放掉 */
+}
+
 int tnx_entry(const TND_API_TABLE *api) {
     /* **必须在任何可能崩溃的代码之前写。**
      * 所以这一句排在 gApi = api 前面 —— 哪怕后面全崩了，
@@ -36,7 +58,21 @@ int tnx_entry(const TND_API_TABLE *api) {
     gApi = api;
     if (!api) return 127;
     if (api->Version < TND_API_VERSION) return 126;   /* 内核太老，宁可明确失败 */
-    return tnx_main();
+
+    /* ----------------------------------------------------------------
+     * **一个映像，进两次。**
+     *
+     * 驱动在内核里只载入一次，但入口会被调两次：
+     *   阶段 A（固件还在）  调 tnx_devices()：认领设备、把要用的信息存下来
+     *   阶段 B（固件没了）  调 tnx_main()：真正开始运转，注册块设备
+     *
+     * 为什么必须分两次：认领要读固件（BlockIO / 分区表都在固件手里），
+     * 而运转必须在 ExitBootServices 之后。同一份代码，两个时机。
+     *
+     * 判据用 caps() 而不是「谁把我调起来」——驱动不需要知道自己是怎么被调的。
+     * ----------------------------------------------------------------*/
+    if (!(api->caps() & TND_CAP_FW_FS)) return tnx_main();   /* 阶段 B */
+    return tnx_devices();                                    /* 阶段 A：只认领 */
 }
 
 /* ------------------------------------------------------------------ 控制台 */
@@ -290,4 +326,43 @@ int tnd_atoi(const char *s) {
 void tnd_memzero(void *p, tnd_size n) {
     unsigned char *q = (unsigned char *)p;
     while (n--) *q++ = 0;
+}
+
+/* ------------------------------------------------------------------ mem*
+ *
+ * **编译器的正常产物，不是我们主动调的。** 结构体整体赋值、数组初始化这些
+ * 都会让 clang 生成 `memcpy` 调用 —— 哪怕加了 -ffreestanding。而一个 TNX
+ * 模块只链接本文件和程序自己，没有 libc，于是这一行：
+ *
+ *     gCtxPool[slot] = gCtx;
+ *
+ * 会在链接时变成 `undefined symbol: memcpy`，看起来像工具链坏了，其实就是
+ * 缺了三个 libc 函数。
+ *
+ * **故意声明成 weak**：examples/stress/src/shim.c 里有自己的实现，程序里的
+ * 强符号必须赢，否则会报重复定义。
+ * -------------------------------------------------------------------------*/
+/* noinline + volatile：否则 clang 会把这个逐字节循环**优化回一次 memcpy
+ * 调用** —— 也就是调用它自己，无限递归。实测的后果是整个驱动状态被写坏，
+ * 连第一块盘都读不出数据。 */
+__attribute__((weak, noinline)) void *memcpy(void *dst, const void *src, unsigned long n) {
+    volatile unsigned char       *d = (volatile unsigned char *)dst;
+    volatile const unsigned char *s = (volatile const unsigned char *)src;
+    while (n--) *d++ = *s++;
+    return dst;
+}
+
+__attribute__((weak, noinline)) void *memset(void *dst, int v, unsigned long n) {
+    volatile unsigned char *d = (volatile unsigned char *)dst;
+    while (n--) *d++ = (unsigned char)v;
+    return dst;
+}
+
+__attribute__((weak, noinline)) void *memmove(void *dst, const void *src, unsigned long n) {
+    volatile unsigned char       *d = (volatile unsigned char *)dst;
+    volatile const unsigned char *s = (volatile const unsigned char *)src;
+    if (d == s || n == 0) return dst;
+    if (d < s) { while (n--) *d++ = *s++; }
+    else { d += n; s += n; while (n--) *--d = *--s; }
+    return dst;
 }

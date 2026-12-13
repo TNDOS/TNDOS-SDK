@@ -40,7 +40,57 @@ typedef unsigned long long tnd_size;
 #  define TND_ABI
 #endif
 
-#define TND_API_VERSION 0x00020800u   /* v2.8：块设备加了 Write */
+#define TND_API_VERSION 0x00020F00u   /* v2.15：加 storage_register（存储后端接口） */
+
+/* ============================================================================
+ * **存储后端接口（v2.15）。**
+ *
+ * 驱动只交「一个可读写的扇区区间」：Read / Write / Sectors。名字查重、只读、
+ * 容量未知、越界检查都由内核的块设备层做 —— 不让每个驱动重写一遍。
+ *
+ * 这一层的用途是「同一块盘有多种走法」：NVMe namespace、RAID 卷、分区、
+ * 测试桩。接口之上不许出现具体控制器名词。 */
+typedef struct TND_STORAGE {
+    tnd_u32     StructSize;
+    const char *Name;          /* "NVME0" / "RAID0"；重名会被拒绝 */
+    void       *Ctx;           /* 这个设备的私有状态，读写时原样传回 */
+    tnd_u64     Sectors;       /* 0 = 未知 */
+    tnd_u32     SectorSize;    /* 只接受 512 */
+
+    /* 0 = 成功；负值见下面的 TND_ST_E_*。 */
+    int (*TND_ABI Read) (void *ctx, tnd_u64 lba, tnd_u32 count, void *buf);
+    int (*TND_ABI Write)(void *ctx, tnd_u64 lba, tnd_u32 count, const void *buf);
+
+    /* 可选：出错后复位并允许重试一次。返回 0 = 可以重试。 */
+    int (*TND_ABI Recover)(void *ctx);
+} TND_STORAGE;
+
+/* 与块设备层同一套错误码，不另立门户。 */
+#define TND_ST_E_ARG     (-1)
+#define TND_ST_E_RANGE   (-2)
+#define TND_ST_E_IO      (-3)
+#define TND_ST_E_RO      (-4)
+#define TND_ST_E_TIMEOUT (-5)
+#define TND_ST_E_STATE   (-6)
+#define TND_ST_E_NODEV   (-7)
+
+/* 阶段能力位 —— 程序用 caps() 查，而不是靠文档判断自己该在哪一阶段跑。
+ *
+ * 这是**对外契约**的一部分：新增一位是次版本，改语义是主版本。 */
+/* tnx_devices() 的返回值之一：**这是 APP，不是驱动，把我释放掉。**
+ *
+ * 和 PE 头里那句「这不是 Windows 程序」是同一个道理：先由程序自己说清楚，
+ * 再说「你可以把我丢掉了」。SDK 的缺省实现会打一行说明并返回这个值（-1，
+ * 也就是全 1），内核看到它就释放这条记录 —— 不认领、阶段 B 也不运行。
+ *
+ * 反过来：**写了自定义 tnx_devices() 的，就是驱动。** */
+#define TND_CLAIM_NOT_A_DRIVER  (-1)
+
+#define TND_CAP_FW_FS     0x0001u   /* 固件文件系统还活着（阶段 A） */
+#define TND_CAP_FW_POOL   0x0002u   /* 固件内存池可用（阶段 A） */
+#define TND_CAP_FB        0x0004u   /* 自己的帧缓冲控制台（两阶段都有） */
+#define TND_CAP_BLK       0x0008u   /* 自己的块设备（阶段 B） */
+#define TND_CAP_HANDOFF   0x0010u   /* 交接区可用（两阶段都有） */
 
 /* 光标。UEFI 只能显隐，**不能设形状** —— 所以 DOS 的"下划线/整块"
  * 没法照搬，固件给什么形状就是什么形状。
@@ -183,6 +233,20 @@ typedef struct {
     /* 写（v2.8）。**可以为 NULL** —— 只读设备就这么留空，blk_write 会返回 -4。
      * 文件系统看到的是"这块盘不能写"，而不是"写失败了"—— 这两件事不一样。 */
     int (*TND_ABI Write)(tnd_u64 lba, tnd_u32 count, const void *buf);
+
+    /* --- 设备上下文（v2.13 追加）
+     *
+     * **驱动自己的那一份状态，原样传回来。** 一个驱动绑两块盘时，两块盘的
+     * Read 是同一个函数指针，它必须知道「这次是哪块盘」。
+     *
+     * 原来这件事靠内核的一个全局（blk_ctx()）+ 驱动去问 —— 那个做法不可重入，
+     * 而且换盘时全局和驱动状态谁先谁后全靠调用顺序（踩过两次）。
+     *
+     * 现在：注册时把 Ctx 填好，内核对这个设备的每次读写都把它传进来。
+     * **ReadCtx/WriteCtx 非空时优先用它们**，Read/Write 只作为过渡保留。 */
+    void *Ctx;
+    int (*TND_ABI ReadCtx)(void *ctx, tnd_u64 lba, tnd_u32 count, void *buf);
+    int (*TND_ABI WriteCtx)(void *ctx, tnd_u64 lba, tnd_u32 count, const void *buf);
 } TND_BLOCK;
 
 typedef struct {
@@ -342,6 +406,80 @@ typedef struct {
     /* 块设备只由**驱动**通过 blk_register 交上来；文件系统在内核里，
  * 所以 blk_write 不需要出现在 API 表里 —— 那是内核内部的事。 */
     int  (*TND_ABI blk_register)(const TND_BLOCK *b);
+
+    /* **存储后端注册（v2.15）。**
+     *
+     * 和 blk_register 的区别：这一层只要求「读/写/容量」，不要求驱动知道
+     * 块设备表、名字查重、只读标志这些边界。内核负责把它们变成块设备。
+     *
+     * 为什么要两条路并存：blk_register 是已经能用的老路，storage_register 是
+     * 给「同一块盘有多种走法」（namespace / 阵列卷 / 测试桩）准备的。
+     * 驱动可以先用后者，行为与前者一致。 */
+    int  (*TND_ABI storage_register)(const TND_STORAGE *st);
+
+    
+    /* --- 分区（v2.10 追加）
+     *
+     * **分区就是一块子块设备。** 它把读写转发给父设备、加上起始偏移 ——
+     * 于是文件系统完全不需要知道「分区表」是什么东西：它只挂块设备，
+     * 挂不上的自然不是 FAT。
+     *
+     * 这样职责才分得干净：
+     *   驱动（NVME/AHCI）  只报「我扫到一块盘」
+     *   DP.TNX            读 MBR/GPT，用这个函数切出分区
+     *   fat.c             挂载每一个块设备
+     *
+     * parent 是父设备的块设备号，lba 相对父设备。返回新块设备号，<0 失败。 */
+    int  (*TND_ABI blk_part)(int parent, tnd_u64 lba, tnd_u64 sectors, const char *name);
+
+    /* --- 块设备读写（v2.10 追加）
+     *
+     * **给 DP.TNX 这类工具用的。** 分区表解析本来就不该在文件系统里 ——
+     * 那是个独立的活：读扇区、看懂 MBR/GPT、把分区登记出去。
+     *
+     * 这四个就是它需要的全部：有多少块设备、每块多大、怎么读写扇区。
+     * 返回值约定和内核内部一致：0 成功，<0 失败。 */
+    int     (*TND_ABI blk_count)(void);
+    tnd_u64 (*TND_ABI blk_sectors)(int idx);
+    int     (*TND_ABI blk_read)(int idx, tnd_u64 lba, tnd_u32 count, void *buf);
+    int     (*TND_ABI blk_write)(int idx, tnd_u64 lba, tnd_u32 count, const void *buf);
+
+    /* --- 交接区（v2.11 追加）
+     *
+     * **跨 exitboot 的唯一合法载体。** 边界之前 put，边界之后 get；
+     * 它只接受 POD 数据，不接受指针 —— 引用别处必须用相对本块的偏移。
+     *
+     * 为什么需要：边界之后固件的内存池全部作废，驱动想把自己已经配好的
+     * 东西（帧缓冲参数、控制器状态）带过去，只能放在我们自己拥有的内存里。
+     *
+     * put 的语义：同名槽位已存在就**失败**，不覆盖 —— 覆盖是 bug 的温床。
+     * 返回值：0 成功，<0 失败（表满 / 重名 / 越界）。 */
+    int (*TND_ABI handoff_put)(const char *tag, const void *src, tnd_u32 len);
+
+    /* get：把槽位内容拷到 dst。slot 给第几个同名槽（通常 0）。
+     * 返回值：>=0 表示拿到的字节数，<0 表示没有。 */
+    int (*TND_ABI handoff_get)(const char *tag, void *dst, tnd_u32 cap);
+
+    /* --- 阶段能力（v2.11 追加）
+     *
+     * 程序按它决定自己能不能跑，**而不是靠文档约定**。
+     * 每一位对应一种「只在某一阶段存在」的东西，见 TND_CAP_*。
+     * 返回位掩码；0 表示什么都没有（基本不可能）。 */
+    tnd_u32 (*TND_ABI caps)(void);
+
+    /* --- 固件入口（v2.12 追加）
+     *
+     * **阶段 A 才非 0。** 驱动在 tnx_devices() 里可以直接用标准 UEFI 协议：
+     * BlockIO、DiskIO、DevicePath、PCI IO —— 不必等内核替它包一层。
+     *
+     * 为什么这么做：分区表、磁盘几何、设备路径这些东西本来就是固件解析好
+     * 放在那儿的。内核再包一套「盘/分区列表」，等于把同一件事实现第三遍。
+     * 给表，让驱动按 UEFI 的方式自己做。
+     *
+     * **只能在阶段 A 用。** exitboot 之后这两个都返回 0 —— 那时固件已经
+     * 不在位，拿到的指针全是野的。 */
+    const void *(*TND_ABI fw_table)(void);        /* EFI_SYSTEM_TABLE* 或 0 */
+    void       *(*TND_ABI fw_image_handle)(void); /* 内核的 EFI_HANDLE 或 0 */
 
 } TND_API_TABLE;
 

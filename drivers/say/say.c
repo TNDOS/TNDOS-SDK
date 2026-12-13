@@ -48,6 +48,15 @@ static const TND_DRIVER_DESC gDesc = {
     probe, attach, detach
 };
 
+
+/* **认领阶段（阶段 A，固件还活着）。**
+ *
+ * 现在这里是占位：本驱动还不需要从固件拿东西。以后要把「自己那块设备」
+ * 的现状存下来时（容量、分区、BAR…），写在这里，用 tnd_fw_table() 拿固件，
+ * 用 tnd_handoff_put() 存给阶段 B。
+ *
+ * 返回 0 = 我是驱动，继续；返回 TND_CLAIM_NOT_A_DRIVER = 我不是。 */
+int tnx_devices(void) { return 0; }
 int tnx_main(void) {
     const TND_API_TABLE *api = tnd_api();
 

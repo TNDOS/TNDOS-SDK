@@ -14,6 +14,16 @@
 /* 用户必须实现这个 */
 int tnx_main(void);
 
+/* **认领入口（阶段 A）**
+ *
+ * 只有驱动程序需要写它。此时 Boot Services 还活着：固件的 BlockIO、
+ * 分区表、PCI 配置都能读。把要用的东西存下来（handoff_put），
+ * tnx_main 在 ExitBootServices 之后跑，那时只剩这些存下来的东西。
+ *
+ * 普通程序不写它 —— 弱符号返回 0，内核照常加载。
+ */
+int tnx_devices(void);
+
 /* --- 底层：拿到 API 表本身（一般不用） --- */
 const TND_API_TABLE *tnd_api(void);
 

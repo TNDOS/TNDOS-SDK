@@ -97,8 +97,7 @@ static void mouse_byte(PS2_CTX *c, unsigned char b) {
         if (flags & 0x20) dy -= 256;
         c->mx = dx; c->my = dy; c->mbtn = flags & 0x07;
         c->mpkts++;
-        tnd_printf("  [ps2] mouse pkt %d: dx=%d dy=%d buttons=%d\r\n",
-                   c->mpkts, dx, dy, c->mbtn);
+        /* 不再逐包往控制台打 —— 那是给调试用的，会把提示符刷掉 */
     }
     c->mcycle = 0;
 }
@@ -125,13 +124,13 @@ static int mouse_init(PS2_CTX *c) {
     cmd(0x60); data(cfg);
 
     cmd(0xD4); data(0xF4);                      /* 0xD4=发给鼠标, 0xF4=开始上报 */
-    if (!wait_read()) { tnd_puts("  [ps2] mouse: no ACK for 0xF4\r\n"); return 0; }
+    if (!wait_read()) return 0;
     r = inb(PS2_DATA);
     if (r != 0xFA) {
-        tnd_printf("  [ps2] mouse: 0xF4 answered 0x%x (expected 0xFA)\r\n", r);
+        (void)r;                          /* 不打控制台；见 ps2_hw_init 顶部 */
         return 0;
     }
-    tnd_puts("  [ps2] mouse: aux port enabled, data reporting on\r\n");
+    /* (no console output here -- see above) */
     c->mready = 1;
     return 1;
 }
@@ -173,7 +172,44 @@ static int poll(PS2_CTX *c) {
         default: break;
         }
     }
-    c->ext = 0;
+    /* **扩展键（0xE0 前缀）：方向键、Home/End、Delete、PageUp/Down。**
+     *
+     * 它们不产字符，全靠扫描码区分 —— 所以必须把扫描码带上去，
+     * 否则上层的行编辑器永远收不到「上」「下」「左」「右」，
+     * 命令历史和光标移动就全废了。
+     *
+     * 编码沿用 in_pollkey 的约定：`(扫描码 << 16) | UnicodeChar`。
+     * 扩展键的扫描码用 0xE0xx 表示，和固件 EFI_INPUT_KEY 里
+     * ScanCode 只装 0x00-0xFF 的习惯略有不同 —— 但上层只拿它做相等比较，
+     * 只要驱动和 shell 两边一致就行。 */
+    if (c->ext) {
+        int uefi;
+        c->ext = 0;
+        if (b & 0x80) return -1;          /* 松开码 */
+        /* **转成 UEFI 的扫描码编号。**
+         *
+         * in_pollkey 的约定是「和固件 EFI_INPUT_KEY 的拼法一致」，
+         * 而 shell 的行编辑器用的就是 UEFI 那一套：
+         *     01 上  02 下  03 右  04 左  05 Home  06 End
+         *     07 Ins 08 Del 09 PgUp 0A PgDn
+         * PS/2 给的是 0xE048 / 0xE050 / 0xE04D / 0xE04B …，编号体系不同，
+         * 不转的话上层一个都对不上，方向键就等于没按。 */
+        switch (sc) {
+        case 0x48: uefi = 0x01; break;    /* Up     */
+        case 0x50: uefi = 0x02; break;    /* Down   */
+        case 0x4D: uefi = 0x03; break;    /* Right  */
+        case 0x4B: uefi = 0x04; break;    /* Left   */
+        case 0x47: uefi = 0x05; break;    /* Home   */
+        case 0x4F: uefi = 0x06; break;    /* End    */
+        case 0x52: uefi = 0x07; break;    /* Insert */
+        case 0x53: uefi = 0x08; break;    /* Delete */
+        case 0x49: uefi = 0x09; break;    /* PageUp */
+        case 0x51: uefi = 0x0A; break;    /* PgDown */
+        default:   return -1;             /* 其余的扩展键先不认 */
+        }
+        return (int)((unsigned int)uefi << 16);
+    }
+
     if (b & 0x80) return -1;              /* 松开码 */
     if (sc >= NTAB) return -1;
     {
@@ -183,6 +219,14 @@ static int poll(PS2_CTX *c) {
         char ch = upper ? kShft[sc] : kNorm[sc];
         if (!ch) return -1;
         c->keys++;
+        /* **普通键不要带扫描码。**
+         *
+         * 试过带上（高位放扫描码），结果 shell 的行编辑器第一件事就是
+         * `if (k.ScanCode) switch (...)`，回车因此进了 switch 的 default,
+         * 永远走不到下面的「UnicodeChar 是 CR/LF 就提交」。
+         *
+         * 结论：只有**扩展键**才带扫描码（那些键没有字符，只能靠它区分）；
+         * 有字符的键保持高 16 位为 0，让上层走字符那条路。 */
         return (int)(unsigned char)ch;
     }
 }
@@ -236,7 +280,14 @@ static int ps2_hw_init(void) {
     int r;
 
     if (gCtx.ready) return 1;
-    tnd_puts("  [ps2] first use -- initialising the 8042 now\r\n");
+    /* **这里一行都不许往控制台打。**
+     *
+     * 懒初始化发生在**第一次按键**那一刻 —— 也就是用户已经看到提示符、
+     * 正在打字的时候。原来这里打了五行 [ps2] ...，把提示符顶上去，
+     * 表现是「路径要回车才显示」。
+     *
+     * 那五行对诊断有用，但它们该进串口，不该进控制台。
+     * 内核那边已经有 `[log] input backend -> PS2`，够了。 */
 
     /* ================================================================
      * i8042 初始化 —— **按通用标准来，不做机型特判**
@@ -282,14 +333,13 @@ static int ps2_hw_init(void) {
     if (!wait_read()) return 0;
     r = inb(PS2_DATA);
     if (r != 0x55) {
-        tnd_printf("  [ps2] controller self-test returned 0x%x (expected 0x55)\r\n", r);
-        return 0;
+        return 0;                     /* 不打控制台；见 ps2_hw_init 顶部 */
     }
 
     cmd(0x20);                             /* 4  读配置字节 */
     if (!wait_read()) return 0;
     cfg = inb(PS2_DATA);
-    tnd_printf("  [ps2] config byte before: 0x%x\r\n", (unsigned)cfg);
+
 
     /* 5  按标准改：关中断、开翻译、两个时钟都使能、保留 bit2、bit3/bit7 清零 */
     cfg &= (unsigned char)~(0x01 | 0x02 | 0x10 | 0x20 | 0x08 | 0x80);
@@ -304,8 +354,7 @@ static int ps2_hw_init(void) {
         unsigned char back = 0;
         cmd(0x20);
         if (wait_read()) back = inb(PS2_DATA);
-        tnd_printf("  [ps2] config byte after : 0x%x  (want bit6=0x40 set, bit4=0)\r\n",
-                   (unsigned)back);
+        (void)back;                   /* 不再打控制台；见 ps2_hw_init 顶部 */
     }
 
     /* **把残留的 ACK 清掉。** 上面每条命令 8042 都回一个 0xFA，
@@ -318,7 +367,7 @@ static int ps2_hw_init(void) {
 
     gCtx.ready = 1;
     (void)mouse_init(&gCtx);
-    tnd_puts("  [ps2] 8042 ready\r\n");
+    /* (no console output here -- see above) */
     return 1;
 }
 
@@ -353,6 +402,15 @@ static const TND_DRIVER_DESC gDesc = {
 };
 
 /* ------------------------------------------------------------------ 入口 */
+
+/* **认领阶段（阶段 A，固件还活着）。**
+ *
+ * 现在这里是占位：本驱动还不需要从固件拿东西。以后要把「自己那块设备」
+ * 的现状存下来时（容量、分区、BAR…），写在这里，用 tnd_fw_table() 拿固件，
+ * 用 tnd_handoff_put() 存给阶段 B。
+ *
+ * 返回 0 = 我是驱动，继续；返回 TND_CLAIM_NOT_A_DRIVER = 我不是。 */
+int tnx_devices(void) { return 0; }
 int tnx_main(void) {
     const TND_API_TABLE *api = tnd_api();
     int rc, got = 0;

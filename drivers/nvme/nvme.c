@@ -68,6 +68,8 @@ static int  nvme_write(tnd_u32 nsid, tnd_u64 slba, tnd_u32 nlb, tnd_u64 buf);
  * **两者的单位必须一致** —— 下面那个 1 就是"一次一个 LBA"，
  * 而单位是不是 512 取决于 namespace 的 LBA format。挂不上 FAT 就说明假设错了。 */
 static int nvme_blk_read(tnd_u64 lba, tnd_u32 count, void *buf);
+static int nvme_read_ctx(void *ctx, tnd_u64 lba, tnd_u32 count, void *buf);
+static int nvme_write_ctx(void *ctx, tnd_u64 lba, tnd_u32 count, const void *buf);
 static int nvme_blk_write(tnd_u64 lba, tnd_u32 count, const void *buf);
 
 typedef struct {
@@ -75,9 +77,26 @@ typedef struct {
     tnd_u64 cap;
     tnd_u32 vs;
     tnd_u32 mqes, dstrd, timeout;
+
+    /* ---- 属于这一块盘的队列 ---- */
+    volatile tnd_u8 *asq, *acq, *iosq, *iocq;
+    tnd_u32 sqTail, cqHead, cqPhase, cid;
+    tnd_u32 ioSqTail, ioCqHead, ioCqPhase;
 } NVME_CTX;
 
 static NVME_CTX gCtx;
+
+#define gAsq        (gCtx.asq)
+#define gAcq        (gCtx.acq)
+#define gIosq       (gCtx.iosq)
+#define gIocq       (gCtx.iocq)
+#define gSqTail     (gCtx.sqTail)
+#define gCqHead     (gCtx.cqHead)
+#define gCqPhase    (gCtx.cqPhase)
+#define gCid        (gCtx.cid)
+#define gIoSqTail   (gCtx.ioSqTail)
+#define gIoCqHead   (gCtx.ioCqHead)
+#define gIoCqPhase  (gCtx.ioCqPhase)
 
 /* ------------------------------------------------ 管理队列的存储（前置）
  *
@@ -88,18 +107,39 @@ static NVME_CTX gCtx;
  * 函数可以靠前置声明解决，**变量不行**。 */
 #define AQ_DEPTH 4
 
-static volatile tnd_u8 gAsq[AQ_DEPTH * 64] __attribute__((aligned(4096)));
-static volatile tnd_u8 gAcq[AQ_DEPTH * 16] __attribute__((aligned(4096)));
+/* **每块盘一份队列内存。**
+ *
+ * 原来这四块是文件级 static —— 所有控制器共用同一份管理队列和 I/O 队列。
+ * 后果：起第二块盘时，它的命令写进了第一块盘的队列，第一块盘的门铃被敲，
+ * 于是「命令发出去了，完成永远不回」（实测 `** rw: no completion **`）。
+ *
+ * 现在按控制器分槽；gCtx 里存指向自己那一份的指针，换卷时随 gCtx 一起换。 */
+#define NVME_MAX_CTL 4
+
+/* **每一行都要 4KB 对齐，不只是第一行。**
+ *
+ * NVMe 要求队列内存在 4KB 边界上。直接写 [4][AQ_DEPTH*64] 时行距只有
+ * 256 字节 —— 第 0 行对齐，第 1..3 行全部错位，控制器直接不认。
+ * 把行宽向上取整到 4096 就解决了。 */
+#define AQ_SQ_BYTES (((AQ_DEPTH * 64) + 4095) & ~4095)
+#define AQ_CQ_BYTES (((AQ_DEPTH * 16) + 4095) & ~4095)
+#define IO_SQ_BYTES (((IO_DEPTH * 64) + 4095) & ~4095)
+#define IO_CQ_BYTES (((IO_DEPTH * 16) + 4095) & ~4095)
+static volatile tnd_u8 gAsqPool[NVME_MAX_CTL][AQ_SQ_BYTES] __attribute__((aligned(4096)));
+static volatile tnd_u8 gAcqPool[NVME_MAX_CTL][AQ_CQ_BYTES] __attribute__((aligned(4096)));
 static volatile tnd_u8 gIdBuf[4096]        __attribute__((aligned(4096)));
 
-static tnd_u32 gSqTail, gCqHead, gCqPhase, gCid;
+/* 这些计数器和队列指针属于**某一块盘**，所以住在 gCtx 里。
+ * 下面四个 #define 让原来那些直接用名字的代码不用改一行。 */
 
 /* I/O 队列：一对，编号 **1**（0 号是管理队列）。 */
 #define IO_DEPTH 4
-static volatile tnd_u8 gIosq[IO_DEPTH * 64] __attribute__((aligned(4096)));
-static volatile tnd_u8 gIocq[IO_DEPTH * 16] __attribute__((aligned(4096)));
+static volatile tnd_u8 gIosqPool[NVME_MAX_CTL][IO_SQ_BYTES] __attribute__((aligned(4096)));
+static volatile tnd_u8 gIocqPool[NVME_MAX_CTL][IO_CQ_BYTES] __attribute__((aligned(4096)));
 static volatile tnd_u8 gBlk[4096]           __attribute__((aligned(4096)));
-static tnd_u32 gIoSqTail, gIoCqHead, gIoCqPhase;
+/* 跨页传输的中转缓冲（见 nvme_blk_read 里的说明）。 */
+static tnd_u8 gBounce[512]                  __attribute__((aligned(4096)));
+
 
 static tnd_u32 db_stride(void) { return 4u << ((gCtx.cap >> 32) & 0xF); }
 
@@ -129,6 +169,54 @@ static tnd_u32 cq_db(tnd_u32 qid) { return 0x1000 + (qid * 2u + 1u) * db_stride(
 static volatile int gTouch;
 
 /* 认子类 0x0108（NVM）。**不是整个存储类** —— 那会把 AHCI 也认领了。 */
+/* 每块盘一份上下文；下标就是 blk_register 的设备号。
+ *
+ * **gCtx 仍然是「当前盘的工作副本」**，和内核那边的卷表是同一个套路：
+ * 切盘的时候把副本存回对应的格子、把目标格子的内容换进来。
+ * 这样用到 gCtx 的那几百行一行都不用改。 */
+static NVME_CTX gCtxPool[4];      /* 按**控制器**索引（队列属于控制器） */
+static int      gCtxActive = 0;   /* 当前换入的是哪个**设备**（-1 = 没有） */
+static int      gBlkUsed[4];      /* 控制器占位 */
+static int      gCtxValid[4];
+
+/* **一个控制器可以带多个 namespace。**
+ *
+ * VMware / VirtualBox 挂第二块盘，给的不是第二个控制器，而是同一个控制器下的
+ * namespace 2 —— 我们原来写死 NSID=1，所以第二块盘永远是隐形的。
+ *
+ * gDevCtl/gDevNsid 就是「设备号 -> (控制器, nsid)」这张表；读写用它定位。 */
+#define NVME_MAX_DEV 8
+static tnd_u32  gDevCtl[NVME_MAX_DEV];
+static tnd_u32  gDevNsid[NVME_MAX_DEV];
+static int      gDevCount = 0;
+static TND_BLOCK bsd[NVME_MAX_DEV];
+static const char *names[NVME_MAX_DEV] = {
+    "NVME0", "NVME1", "NVME2", "NVME3", "NVME4", "NVME5", "NVME6", "NVME7"
+};
+static tnd_u32  gCurNsid = 1;     /* 本次读写用哪个 namespace */
+
+/* 把工作副本存回它自己的格子。 */
+static void ctx_save(void) {
+    if (gCtxActive >= 0 && gCtxActive < gDevCount) {
+        tnd_u32 ctl = gDevCtl[gCtxActive];
+        if (ctl < 4) { gCtxPool[ctl] = gCtx; gCtxValid[ctl] = 1; }
+    }
+}
+
+/* 换到第 i 块盘。 */
+/* 换到第 i 个**设备**（不是控制器）。 */
+static void ctx_use(int i) {
+    tnd_u32 ctl;
+    if (i < 0 || i >= gDevCount) return;
+    ctl = gDevCtl[i];
+    if (ctl > 3 || !gCtxValid[ctl]) return;
+    gCurNsid = gDevNsid[i];
+    if (i == gCtxActive) return;
+    ctx_save();
+    gCtx = gCtxPool[ctl];
+    gCtxActive = i;
+}
+
 static int probe(const TND_DEVICE *dev) {
     /* ####################################################################
      * **这一句是承重的，别删。**
@@ -192,6 +280,23 @@ static int probe(const TND_DEVICE *dev) {
 
 static void *attach(const TND_DEVICE *dev) {
     tnd_u32 cc, csts;
+    int k, slot = -1;
+
+    /* **先占一个槽，再把属于它的队列接上。**
+     *
+     * 队列以前是文件级 static，两个控制器共用一份 —— 第二块盘的命令写进
+     * 第一块盘的队列，门铃却敲在第一块盘上，于是完成永远不回。
+     *
+     * 现在每块盘有自己的队列内存（gAsqPool 等），下面这四行把它挑出来。 */
+    for (k = 0; k < NVME_MAX_CTL; k++) if (!gBlkUsed[k]) { slot = k; break; }
+    if (slot < 0) { tnd_puts("  [nvme] no free controller slot\n"); return 0; }
+
+    gCtx.asq   = gAsqPool[slot];
+    gCtx.acq   = gAcqPool[slot];
+    gCtx.iosq  = gIosqPool[slot];
+    gCtx.iocq  = gIocqPool[slot];
+    gCtx.sqTail = gCtx.cqHead = gCtx.cqPhase = gCtx.cid = 0;
+    gCtx.ioSqTail = gCtx.ioCqHead = gCtx.ioCqPhase = 0;
 
     gCtx.base = dev->Bar[0] & ~(tnd_u64)0x3FFF;   /* 寄存器区要 16KB 对齐 */
     if (!gCtx.base) {
@@ -313,19 +418,88 @@ static void *attach(const TND_DEVICE *dev) {
      * ExitBootServices 之后那台机器就**没有文件系统**。
      * --------------------------------------------------------------- */
     {
-        static TND_BLOCK bsd;
-        int brc;
-        bsd.StructSize = sizeof(TND_BLOCK);
-        bsd.Name       = "NVME0";
-        bsd.SectorSize = 512;
-        bsd.Reserved   = 0;
-        bsd.Sectors    = 0;
-        bsd.Read       = nvme_blk_read;
-        bsd.Write      = nvme_blk_write;
-        brc = tnd_api()->blk_register(&bsd);
-        tnd_printf("  [nvme] blk_register : %d\n", brc);
-        if (brc == 0)
-            tnd_puts("  [nvme] ** the kernel can now read this disk without any firmware **\n");
+        /* **一个控制器，多个 namespace。**
+         *
+         * 先用 Identify Namespace List（CNS=2，NSID=0）问「你有哪些 namespace」，
+         * 再逐个 Identify Namespace 取容量，每个都注册成一个块设备。
+         *
+         * 这就是 VMware / VirtualBox 挂第二块盘时缺的那一步：它们给的是同一个
+         * 控制器下的 nsid 2，而旧代码只认 nsid 1。 */
+        /* **用控制器里的 NN（namespace 数量）来枚举。**
+         *
+         * 先试过 CNS=2（Namespace List），但这台 QEMU 上它没返回，于是退回
+         * nsid=1 —— 而 nsid 1 未必是启动盘，结果挂上了另一块盘、DP 都读不到。
+         *
+         * Identify Controller 的偏移 0x204 是 NN（Number of Namespaces），
+         * 逐个数 nsid 比问列表更笨，但更可靠：问不到就试，试不通就跳过。 */
+        tnd_u32 nn = 0;
+        tnd_u32 nsid;
+        tnd_u32 i;
+
+        for (i = 0; i < 4096; i++) gIdBuf[i] = 0;
+        if (nvme_admin(0x06, 0, 1, 0, (tnd_u64)(tnd_size)gIdBuf, 0)) {
+            nn = (tnd_u32)gIdBuf[0x204] | ((tnd_u32)gIdBuf[0x205] << 8) |
+                 ((tnd_u32)gIdBuf[0x206] << 16) | ((tnd_u32)gIdBuf[0x207] << 24);
+        }
+        tnd_printf("  [nvme] controller reports NN = %u namespace(s)\n", (unsigned)nn);
+        /* **不信 NN，自己试。**
+         *
+         * 实测 QEMU 用 nvme-ns 挂第二块盘时，NN 不一定报 2；而「试到没有为止」
+         * 的代价只是几条 Identify。反过来，漏掉一个 namespace 就是一块盘
+         * 完全不出现 —— 那才是难查的。 */
+        if (nn < 4) nn = 4;
+        if (nn > NVME_MAX_DEV) nn = NVME_MAX_DEV;
+
+        for (nsid = 1; nsid <= nn; nsid++) {
+
+            tnd_u64 nsze = 0;
+            tnd_u32 lbads = 9;
+            int dev, brc;
+
+            if (nsid == 0) continue;
+
+            for (i = 0; i < 4096; i++) gIdBuf[i] = 0;
+            if (nvme_admin(0x06, nsid, 0, 0, (tnd_u64)(tnd_size)gIdBuf, 0)) {
+                tnd_u32 k;
+                for (k = 0; k < 8; k++) nsze |= (tnd_u64)gIdBuf[k] << (8 * k);
+                lbads = (tnd_u32)gIdBuf[0x80] | ((tnd_u32)gIdBuf[0x81] << 8);
+                if (lbads < 9 || lbads > 20) lbads = 9;
+            }
+            (void)lbads;
+
+            /* **容量 0 = 这个 nsid 不存在。** 试到没有为止的策略会撞上几个
+             * 空槽，注册它们只会在块设备表里留下 sectors=0 的幽灵，
+             * 让分区扫描和盘符都多一层噪音。跳过。 */
+            if (nsze == 0) continue;
+
+            if (gDevCount >= NVME_MAX_DEV) break;
+            dev = gDevCount++;
+            gDevCtl[dev]  = (tnd_u32)slot;
+            gDevNsid[dev] = nsid;
+
+            bsd[dev].StructSize = sizeof(TND_BLOCK);
+            bsd[dev].Name       = names[dev];
+            bsd[dev].SectorSize = 512;
+            bsd[dev].Reserved   = (tnd_u32)dev;
+            bsd[dev].Sectors    = nsze;      /* **容量上报**，块层才能做边界检查 */
+            bsd[dev].Ctx        = (void *)(tnd_size)dev;   /* 设备号就是上下文 */
+            bsd[dev].ReadCtx    = nvme_read_ctx;
+            bsd[dev].WriteCtx   = nvme_write_ctx;
+            bsd[dev].Read       = 0;    /* 只走 ReadCtx/WriteCtx（v2.14） */
+            bsd[dev].Write      = 0;
+            brc = tnd_api()->blk_register(&bsd[dev]);
+            tnd_printf("  [nvme] blk_register %s  nsid=%u  %u sectors : %d\n",
+                       names[dev], (unsigned)nsid, (unsigned)nsze, brc);
+        }
+
+        /* 控制器上下文存回控制器自己的格子；下次 Read 会按设备号换进来。 */
+        if (slot >= 0) {
+            gCtxPool[slot] = gCtx;
+            gCtxValid[slot] = 1;
+            gCtxActive = -1;
+        }
+
+        tnd_puts("  [nvme] ** the kernel can now read these disks without any firmware **\n");
     }
 
     return &gCtx;
@@ -333,17 +507,44 @@ static void *attach(const TND_DEVICE *dev) {
 
 static int nvme_blk_write(tnd_u64 lba, tnd_u32 count, const void *buf) {
     const tnd_u8 *p = (const tnd_u8 *)buf;
-    tnd_u32 i;
+    tnd_u32 i, k;
     if (count == 0 || count > 128) return -1;
-    /* 和读一样按扇区拆：nvme_rw 只填 PRP1，一次命令的数据必须在一个 4KB 页内 */
+    /* 和读一样按扇区拆；跨页的走中转（PRP1 只覆盖一页，见读那边的说明）。 */
     for (i = 0; i < count; i++) {
-        if (!nvme_write(1, lba + i, 1, (tnd_u64)(tnd_size)(p + (tnd_size)i * 512)))
-            return -1;
+        const tnd_u8 *src = p + (tnd_size)i * 512;
+        if ((((tnd_u64)(tnd_size)src) & 0xFFFu) + 512u > 4096u) {
+            for (k = 0; k < 512; k++) gBounce[k] = src[k];
+            if (!nvme_write(gCurNsid, lba + i, 1, (tnd_u64)(tnd_size)gBounce)) return -1;
+        } else {
+            if (!nvme_write(gCurNsid, lba + i, 1, (tnd_u64)(tnd_size)src)) return -1;
+        }
     }
     return 0;
 }
 
+/* **带上下文的读写。** ctx 就是注册时填的设备号，驱动不再去问内核。 */
+static int nvme_read_ctx(void *ctx, tnd_u64 lba, tnd_u32 count, void *buf) {
+    ctx_use((int)(tnd_size)ctx);
+    return nvme_blk_read(lba, count, buf);
+}
+
+static int nvme_write_ctx(void *ctx, tnd_u64 lba, tnd_u32 count, const void *buf) {
+    ctx_use((int)(tnd_size)ctx);
+    return nvme_blk_write(lba, count, buf);
+}
+
 static int nvme_blk_read(tnd_u64 lba, tnd_u32 count, void *buf) {
+    /* **先换入「这块盘」的上下文。**
+     *
+     * 内核在调 Read 之前把设备号写进 blk_ctx()，所以这里能知道该用哪份。
+     * 不换的话第二块盘会用第一块的队列门铃地址，读出来的是另一块盘的数据
+
+     * —— 而且看起来完全正常，极难查。 */
+    /* **这里不再问全局。**
+     *
+     * 带上下文的路径已经在进来之前 ctx_use(ctx) 好了；这里再问一次全局，
+     * 会用陈旧的值把它覆盖回去 —— 实测：第二块盘读出来是第一块盘的数据。
+     * 老路径（Read）由下面的 nvme_blk_read_legacy 负责切上下文。 */
     /* **必须支持多扇区。**
      *
      * 原来这里写着 count != 1 就返回失败，理由是"文件系统一次只要一个" ——
@@ -363,11 +564,28 @@ static int nvme_blk_read(tnd_u64 lba, tnd_u32 count, void *buf) {
      * 单个扇区永远在页内，不需要 PRP 列表。做 PRP 列表是下一步的事。 */
     {
         tnd_u8 *p = (tnd_u8 *)buf;
-        tnd_u32 i;
+        tnd_u32 i, k;
         if (count == 0 || count > 128) return -1;   /* 128 * 512 = 64 KB */
         for (i = 0; i < count; i++) {
-            if (!nvme_read(1, lba + i, 1, (tnd_u64)(tnd_size)(p + (tnd_size)i * 512)))
-                return -1;
+            tnd_u8 *dst = p + (tnd_size)i * 512;
+            /* **跨页的必须中转。**
+             *
+             * PRP1 只能覆盖「起始地址所在的那一页之内」。一个 512 字节的
+             * 传输只要落在页尾（偏移 0xF00 起），后半截根本没有落点 ——
+             * 控制器写满当前页就结束，**不报错**。
+             *
+             * 实测症状：fat.c 的 gSec[512] 只按 16 字节对齐，恰好跨页，于是
+             * 每个扇区只回来 256 字节，而 blk_read 返回成功。文件读到 256
+             * 字节就变成零，批处理在第七行停住 —— 看上去像脚本坏了。
+             *
+             * 对齐是调用方的事，但**正确性是驱动的事**：这里用一块 4 KB 对齐的
+             * 中转缓冲兜住，任何调用方传什么指针都不会错。 */
+            if ((((tnd_u64)(tnd_size)dst) & 0xFFFu) + 512u > 4096u) {
+                if (!nvme_read(gCurNsid, lba + i, 1, (tnd_u64)(tnd_size)gBounce)) return -1;
+                for (k = 0; k < 512; k++) dst[k] = gBounce[k];
+            } else {
+                if (!nvme_read(gCurNsid, lba + i, 1, (tnd_u64)(tnd_size)dst)) return -1;
+            }
         }
         return 0;
     }
@@ -409,8 +627,8 @@ static int nvme_enable(void) {
      * 结论：**这一步不该在这里做。** 清 EN 已经足以回到已知状态。 */
     (void)i;
 
-    for (k = 0; k < (tnd_u32)sizeof(gAsq); k++) gAsq[k] = 0;
-    for (k = 0; k < (tnd_u32)sizeof(gAcq); k++) gAcq[k] = 0;
+    for (k = 0; k < (tnd_u32)(AQ_DEPTH * 64); k++) gAsq[k] = 0;
+    for (k = 0; k < (tnd_u32)(AQ_DEPTH * 16); k++) gAcq[k] = 0;
     gSqTail = 0; gCqHead = 0; gCqPhase = 1; gCid = 0;   /* 完成队列的相位从 1 开始 */
 
     /* AQA：ASQS 在 bits 11:0，ACQS 在 bits 27:16，都是「深度-1」 */
@@ -494,8 +712,8 @@ static int nvme_create_io_queues(void) {
     tnd_u32 k;
     tnd_u32 qsz = (IO_DEPTH - 1u) << 16;
 
-    for (k = 0; k < (tnd_u32)sizeof(gIosq); k++) gIosq[k] = 0;
-    for (k = 0; k < (tnd_u32)sizeof(gIocq); k++) gIocq[k] = 0;
+    for (k = 0; k < (tnd_u32)(IO_DEPTH * 64); k++) gIosq[k] = 0;
+    for (k = 0; k < (tnd_u32)(IO_DEPTH * 16); k++) gIocq[k] = 0;
     gIoSqTail = 0; gIoCqHead = 0; gIoCqPhase = 1;
 
     if (!nvme_admin(0x05, 0, 1u | qsz, 1u /* PC */,
@@ -586,6 +804,15 @@ static const TND_DRIVER_DESC gDesc = {
     probe, attach, detach
 };
 
+
+/* **认领阶段（阶段 A，固件还活着）。**
+ *
+ * 现在这里是占位：本驱动还不需要从固件拿东西。以后要把「自己那块设备」
+ * 的现状存下来时（容量、分区、BAR…），写在这里，用 tnd_fw_table() 拿固件，
+ * 用 tnd_handoff_put() 存给阶段 B。
+ *
+ * 返回 0 = 我是驱动，继续；返回 TND_CLAIM_NOT_A_DRIVER = 我不是。 */
+int tnx_devices(void) { return 0; }
 int tnx_main(void) {
     int rc;
     tnd_puts("\r\n  ================================================\r\n");

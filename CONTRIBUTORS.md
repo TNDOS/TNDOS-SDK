@@ -23,8 +23,24 @@ Co-authored-by: DeepSeek <noreply@deepseek.com>
 ```
 
 这和 Claude Code 用的 `Co-authored-by: Claude <noreply@anthropic.com>` 是同一个做法。
-**它只是提交信息里的一行文本** —— 不需要账号、不需要权限、不需要谁批准，
-任何工具都能加。GitHub 会把它算进贡献者列表，名字会出现在提交页面和贡献者墙上。
+**它只是提交信息里的一行文本** —— 不需要账号、不需要权限、不需要谁批准，任何工具都能加。
+
+**它能做到什么、不能做到什么**（这条查过 GitHub 的实际行为，以前这里写错了）：
+
+```
+能做到    提交页面显示「Co-authored by DeepSeek」；
+          如果这个邮箱绑定了 GitHub 账号，会显示那个账号的头像
+做不到    **不会进入仓库的贡献者列表**（Insights -> Contributors）
+          GitHub 那张表只统计 commit 的 Author，不看 Co-authored-by
+```
+
+**要出现在贡献者列表里，只有一条路**：让这个身份成为某次提交的 **Author**，
+并且那个邮箱绑定到一个 GitHub 账号。做法和 `dependabot[bot]` 一样 ——
+建一个专用账号，用它提交（或与人对半分：它写的提交它作 Author，人作 Reviewer）。
+
+**我们没有这么做，是有意的**：目前所有提交的 Author 都是人 —— 人定方向、做决定、
+在真机上验证、按推送键。AI 是工具，不是可以承担责任的主体。
+这条如果哪天改了，必须同时改这里，并写清「哪一部分由 AI 署名」。
 
 ### 关于头像
 
